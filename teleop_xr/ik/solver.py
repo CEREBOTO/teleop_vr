@@ -89,7 +89,7 @@ class PyrokiSolver:
             verbose=False,
             linear_solver="dense_cholesky",
             trust_region=None,
-            termination=jaxls.TerminationConfig(max_iterations=5),
+            termination=jaxls.TerminationConfig(max_iterations=3),
         )
 
         # Return the optimized joint configuration for the first (and only) timestep

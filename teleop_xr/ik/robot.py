@@ -21,6 +21,16 @@ class BaseRobot(ABC):
         self.mesh_path: str | None = None
 
     @property
+    def ctrl_to_ee_rotation(self) -> jaxlie.SO3:
+        """Rotation that remaps VR controller body axes to EE body axes.
+
+        After the RUB→FLU conversion the controller body frame is
+        X=forward, Y=left, Z=up.  Override this when the URDF EE link
+        uses a different convention (e.g. Z=approach for most arms).
+        """
+        return jaxlie.SO3.identity()
+
+    @property
     def orientation(self) -> jaxlie.SO3:
         """
         Rotation from the robot's base frame to the canonical ROS2 frame (X-forward, Z-up).

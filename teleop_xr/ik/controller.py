@@ -258,22 +258,26 @@ class IKController:
         """
         Compute the target robot pose based on XR controller motion.
 
-        Args:
-            t_ctrl_curr: Current XR controller pose.
-            t_ctrl_init: XR controller pose at the start of teleoperation.
-            t_ee_init: Robot end-effector pose at the start of teleoperation.
+        Translation delta is applied in the world frame (user moves hand
+        forward → EE moves forward regardless of EE orientation).
 
-        Returns:
-            jaxlie.SE3: The calculated target pose for the robot end-effector.
+        Rotation delta is applied in the body frame: the rotation from
+        controller-init to controller-current is expressed in the
+        controller's own body frame, then applied to the EE in the EE's
+        body frame.  This ensures that rolling/pitching/yawing the VR
+        controller maps to the corresponding rotation of the gripper,
+        independent of the EE's absolute orientation in the world.
         """
         t_delta_ros = t_ctrl_curr.translation() - t_ctrl_init.translation()
         t_delta_robot = self.robot.ros_to_base @ t_delta_ros
 
-        q_delta_ros = t_ctrl_curr.rotation() @ t_ctrl_init.rotation().inverse()
-        q_delta_robot = self.robot.ros_to_base @ q_delta_ros @ self.robot.base_to_ros
+        q_delta_body = t_ctrl_init.rotation().inverse() @ t_ctrl_curr.rotation()
+
+        R_c2e = self.robot.ctrl_to_ee_rotation
+        q_delta_ee = R_c2e @ q_delta_body @ R_c2e.inverse()
 
         t_new = t_ee_init.translation() + t_delta_robot
-        q_new = q_delta_robot @ t_ee_init.rotation()
+        q_new = t_ee_init.rotation() @ q_delta_ee
 
         return jaxlie.SE3.from_rotation_and_translation(q_new, t_new)
 

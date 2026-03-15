@@ -75,6 +75,14 @@ class OpenArmRobot(BaseRobot):
 
     @property
     @override
+    def ctrl_to_ee_rotation(self) -> jaxlie.SO3:
+        # 180° around [1/√2, 0, 1/√2]  =  Rz(π) @ Ry(-π/2)
+        # Axis mapping: X→Z (roll OK), Y→-Y (pitch negated), Z→X (yaw negated)
+        s = float(jnp.sqrt(2.0)) / 2.0
+        return jaxlie.SO3(wxyz=jnp.array([0.0, s, 0.0, s]))
+
+    @property
+    @override
     def model_scale(self) -> float:
         return 1.0
 

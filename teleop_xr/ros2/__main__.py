@@ -531,6 +531,7 @@ class IKWorker(threading.Thread):
         state_container: dict,
         node: "rclpy.node.Node",
         teleop: Optional[Teleop] = None,
+        q_lock: Optional[threading.Lock] = None,
     ):
         super().__init__(daemon=True)
         self.controller = controller
@@ -539,11 +540,14 @@ class IKWorker(threading.Thread):
         self.state_container = state_container
         self.node = node
         self.teleop = teleop
+        self.q_lock = q_lock or threading.Lock()
         self.teleop_loop = None
         self.latest_xr_state: Optional[XRState] = None
         self._traj_pub_count: int = 0
         self._nan_count: int = 0
         self._last_log_time: float = 0.0
+        self._commanded_q: Optional[np.ndarray] = None
+        self._max_joint_delta: float = 0.15
         self.new_state_event = threading.Event()
         self.running = True
 
@@ -582,7 +586,8 @@ class IKWorker(threading.Thread):
         time.sleep(2.0)
         default_config = np.array(self.robot.get_default_config())
         self._send_config_to_controllers(default_config, duration_ns=int(1e9))
-        self.state_container["q"] = default_config.copy()
+        with self.q_lock:
+            self.state_container["q"] = default_config.copy()
         self.node.get_logger().info(
             "Sent default config to controllers (moving out of zero singularity)"
         )
@@ -602,9 +607,15 @@ class IKWorker(threading.Thread):
                 continue
 
             try:
-                current_config = self.state_container["q"]
                 was_active = self.controller.active
                 deadman_active = bool(self.state_container.get("deadman_active", False))
+
+                if deadman_active and self._commanded_q is not None:
+                    current_config = self._commanded_q.copy()
+                else:
+                    with self.q_lock:
+                        current_config = self.state_container["q"].copy()
+                    self._commanded_q = current_config.copy()
 
                 t0 = time.perf_counter()
                 if deadman_active:
@@ -644,28 +655,38 @@ class IKWorker(threading.Thread):
                     if self._nan_count <= 3 or self._nan_count % 50 == 0:
                         self.node.get_logger().warning(
                             f"IK returned NaN (count={self._nan_count}), "
-                            f"current_config has_nan={np.any(np.isnan(current_config))}, "
                             f"resetting to default config"
                         )
                     new_config = np.array(self.robot.get_default_config())
-                    self.state_container["q"] = new_config.copy()
+                    self._commanded_q = new_config.copy()
+                    with self.q_lock:
+                        self.state_container["q"] = new_config.copy()
                     self._send_config_to_controllers(new_config, duration_ns=int(5e8))
                     self.controller.reset()
                     continue
 
+                delta = new_config - current_config
+                max_abs_delta = float(np.max(np.abs(delta)))
+                if max_abs_delta > self._max_joint_delta:
+                    scale = self._max_joint_delta / max_abs_delta
+                    new_config = current_config + delta * scale
+
                 config_changed = not np.array_equal(new_config, current_config)
                 if config_changed:
-                    self.state_container["q"] = new_config
+                    self._commanded_q = new_config.copy()
+                    with self.q_lock:
+                        self.state_container["q"] = new_config
 
-                    self._send_config_to_controllers(new_config, duration_ns=int(1e8))
+                    self._send_config_to_controllers(new_config, duration_ns=int(2e7))
 
                     self._traj_pub_count += 1
                     now_t = time.perf_counter()
                     if now_t - self._last_log_time > 2.0:
-                        delta = float(np.max(np.abs(new_config - current_config)))
                         self.node.get_logger().info(
                             f"Trajectory published {self._traj_pub_count}x, "
-                            f"max_delta={delta:.6f}, solve={dt * 1000:.1f}ms"
+                            f"max_delta={max_abs_delta:.6f}, "
+                            f"clamped={'Y' if max_abs_delta > self._max_joint_delta else 'N'}, "
+                            f"solve={dt * 1000:.1f}ms"
                         )
                         self._last_log_time = now_t
                 elif is_active and deadman_active:
@@ -712,6 +733,7 @@ def main():
     solver = None
     controller = None
     ik_worker = None
+    q_lock = threading.Lock()
     state_container: dict[str, Any] = {
         "active": False,
         "solve_time": 0.0,
@@ -756,13 +778,15 @@ def main():
         publish_groups = build_publish_groups(node, robot, node.cli)
 
         def joint_state_callback(msg: JointState):
-            current_q = state_container["q"].copy()
+            with q_lock:
+                current_q = state_container["q"].copy()
             actuated_names = robot.actuated_joint_names
             for i, name in enumerate(actuated_names):
                 if name in msg.name:
                     idx = msg.name.index(name)
                     current_q[i] = msg.position[idx]
-            state_container["q"] = current_q
+            with q_lock:
+                state_container["q"] = current_q
 
             if ik_worker and ik_worker.teleop and ik_worker.teleop_loop:
                 joint_dict = dict(
@@ -788,7 +812,7 @@ def main():
         node.create_subscription(
             PoseArray, node.cli.ee_absolute_topic, ee_absolute_callback, 10
         )
-        ik_worker = IKWorker(controller, robot, publish_groups, state_container, node)
+        ik_worker = IKWorker(controller, robot, publish_groups, state_container, node, q_lock=q_lock)
         ik_worker.start()
     else:
         node.get_logger().info("ROS2 Node starting in Teleop mode")
