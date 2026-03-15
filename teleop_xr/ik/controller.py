@@ -397,13 +397,9 @@ class IKController:
                 )
 
             if self.solver is not None:
-                # Solve for new configuration using target poses and current config
-                # Cast inputs to JAX arrays and output back to numpy
+                q_jax = jnp.asarray(q_current)
                 new_config_jax = self.solver.solve(
-                    target_L,
-                    target_R,
-                    target_Head,
-                    jnp.asarray(q_current),
+                    target_L, target_R, target_Head, q_jax,
                 )
                 new_config = np.array(new_config_jax)
 
@@ -412,7 +408,6 @@ class IKController:
                     if self.filter.data_ready():
                         return self.filter.filtered_data
 
-                logger.debug(f"[IKController] New Config: {new_config}")
                 return new_config
 
             return q_current

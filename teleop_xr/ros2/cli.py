@@ -32,6 +32,15 @@ class Ros2CLI(CommonCLI):
     urdf_timeout: float = 5.0
     no_urdf_topic: bool = False
     output_topic: str = "/joint_trajectory"
+    """JointTrajectory output topic (single-topic mode, used when split topics are not set)."""
+    left_output_topic: Optional[str] = None
+    """JointTrajectory topic for left arm controller (bimanual split mode). Both left and right must be set to enable split mode."""
+    right_output_topic: Optional[str] = None
+    """JointTrajectory topic for right arm controller (bimanual split mode). Both left and right must be set to enable split mode."""
+    left_gripper_topic: Optional[str] = None
+    """GripperCommand action topic for left gripper (e.g. /left_gripper_controller/gripper_cmd)."""
+    right_gripper_topic: Optional[str] = None
+    """GripperCommand action topic for right gripper (e.g. /right_gripper_controller/gripper_cmd)."""
     ee_absolute_topic: str = "/teleop_xr/ee_absolute"
 
     ros_args: List[str] = field(default_factory=list)

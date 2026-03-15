@@ -409,18 +409,6 @@ class Teleop:
         )
         received_pose = received_pose @ self.__natural_phone_pose
 
-        # Pose jump protection
-        if self.__previous_received_pose is not None:
-            if not are_close(
-                received_pose,
-                self.__previous_received_pose,
-                lin_tol=0.05,
-                ang_tol=math.radians(35),
-            ):
-                self.__logger.warning("Pose jump detected, resetting the pose")
-                self.__relative_pose_init = None
-                self.__previous_received_pose = received_pose
-                return
         self.__previous_received_pose = received_pose
 
         # Accumulate the pose and publish
@@ -529,7 +517,7 @@ class Teleop:
             await websocket.accept()
 
             try:
-                await asyncio.wait_for(self.__ws_connect_lock.acquire(), timeout=0.05)
+                await asyncio.wait_for(self.__ws_connect_lock.acquire(), timeout=5.0)
             except asyncio.TimeoutError:
                 await websocket.send_text(
                     json.dumps(
@@ -833,7 +821,7 @@ class Teleop:
             port=self.__settings.port,
             ssl_keyfile=ssl_keyfile,
             ssl_certfile=ssl_certfile,
-            log_level="warning",
+            log_level="info",
         )
 
     def stop(self) -> None:

@@ -12,10 +12,11 @@ def ensure_ik_dependencies():
     Raises:
         SystemExit: If JAX is not installed, exits with code 1.
     """
+    import os
+    os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
+
     try:
         import jax
-
-        jax.config.update("jax_platform_name", "cpu")
     except ImportError:
         print(
             "Error: JAX is required for IK mode. "

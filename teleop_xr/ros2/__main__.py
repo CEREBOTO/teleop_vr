@@ -342,8 +342,6 @@ class ROSImageToVideoSource:
             if HAS_CV_BRIDGE:
                 frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
             else:
-                # Basic ROS image to numpy conversion (OpenCV BGR compatible)
-                # Assume rgb8 or bgr8 for now, but handle basic cases
                 dtype = np.uint8
                 if msg.encoding == "rgb8":
                     frame_rgb = np.frombuffer(msg.data, dtype=dtype).reshape(
@@ -383,6 +381,135 @@ def build_joy(gamepad):
     return (buttons, axes), touched
 
 
+_GRIPPER_JOINT_KEYWORDS = ("finger", "gripper")
+
+
+def _is_gripper_joint(name: str) -> bool:
+    return any(kw in name.lower() for kw in _GRIPPER_JOINT_KEYWORDS)
+
+
+def build_publish_groups(
+    node: Any,
+    robot: "BaseRobot",
+    cli: "Ros2CLI",
+) -> list[tuple[Any, list[str], list[int]]]:
+    """Build joint publish groups from CLI configuration.
+
+    In split mode (left/right output topics set), arm joints are partitioned
+    into left/right groups and gripper joints are excluded (handled separately).
+    In single-topic mode, all actuated joints are published together.
+
+    Returns list of (publisher, joint_names, joint_indices) tuples.
+    """
+    actuated = robot.actuated_joint_names
+
+    if cli.left_output_topic and cli.right_output_topic:
+        left_names: list[str] = []
+        left_indices: list[int] = []
+        right_names: list[str] = []
+        right_indices: list[int] = []
+
+        for i, name in enumerate(actuated):
+            if _is_gripper_joint(name):
+                continue
+            lower = name.lower()
+            if "left" in lower:
+                left_names.append(name)
+                left_indices.append(i)
+            elif "right" in lower:
+                right_names.append(name)
+                right_indices.append(i)
+
+        groups: list[tuple[Any, list[str], list[int]]] = []
+        if left_names:
+            left_pub = node.create_publisher(
+                JointTrajectory, cli.left_output_topic, 10
+            )
+            groups.append((left_pub, left_names, left_indices))
+        if right_names:
+            right_pub = node.create_publisher(
+                JointTrajectory, cli.right_output_topic, 10
+            )
+            groups.append((right_pub, right_names, right_indices))
+
+        if groups:
+            node.get_logger().info(
+                f"Bimanual split mode: "
+                f"left={len(left_names)} joints -> {cli.left_output_topic}, "
+                f"right={len(right_names)} joints -> {cli.right_output_topic}"
+            )
+            return groups
+
+    pub = node.create_publisher(JointTrajectory, cli.output_topic, 10)
+    return [(pub, list(actuated), list(range(len(actuated))))]
+
+
+class GripperBridge:
+    """Bridges VR trigger values to ROS2 GripperCommand actions."""
+
+    def __init__(
+        self,
+        node: Any,
+        left_topic: Optional[str],
+        right_topic: Optional[str],
+        max_position: float = 0.04,
+    ):
+        self.node = node
+        self.max_position = max_position
+        self._last_left = -1.0
+        self._last_right = -1.0
+        self._threshold = 0.05
+        self._left_client: Any = None
+        self._right_client: Any = None
+        self._action_type: Any = None
+
+        if not ROS_AVAILABLE:
+            return
+        if not left_topic and not right_topic:
+            return
+
+        try:
+            from control_msgs.action import GripperCommand as GripperCommandAction
+            from rclpy.action import ActionClient
+
+            self._action_type = GripperCommandAction
+            if left_topic:
+                self._left_client = ActionClient(
+                    node, GripperCommandAction, left_topic
+                )
+                node.get_logger().info(f"Gripper action client: {left_topic}")
+            if right_topic:
+                self._right_client = ActionClient(
+                    node, GripperCommandAction, right_topic
+                )
+                node.get_logger().info(f"Gripper action client: {right_topic}")
+        except ImportError:
+            node.get_logger().warning(
+                "control_msgs not installed, gripper control disabled. "
+                "Install with: sudo apt install ros-${ROS_DISTRO}-control-msgs"
+            )
+
+    def update(self, left_trigger: float, right_trigger: float) -> None:
+        """Send gripper goals when trigger value changes beyond threshold."""
+        if self._left_client and abs(left_trigger - self._last_left) > self._threshold:
+            self._send_goal(self._left_client, left_trigger)
+            self._last_left = left_trigger
+        if (
+            self._right_client
+            and abs(right_trigger - self._last_right) > self._threshold
+        ):
+            self._send_goal(self._right_client, right_trigger)
+            self._last_right = right_trigger
+
+    def _send_goal(self, client: Any, trigger_value: float) -> None:
+        if not client.server_is_ready():
+            return
+        goal = self._action_type.Goal()
+        goal.command.position = self.max_position * (1.0 - trigger_value)
+        goal.command.max_effort = 10.0
+        client.send_goal_async(goal)
+
+
 class TeleopNode(Node):
     def __init__(self, cli: Ros2CLI):
         super().__init__("teleop")
@@ -400,7 +527,7 @@ class IKWorker(threading.Thread):
         self,
         controller: IKController,
         robot: BaseRobot,
-        publisher: "rclpy.publisher.Publisher",
+        publish_groups: list[tuple[Any, list[str], list[int]]],
         state_container: dict,
         node: "rclpy.node.Node",
         teleop: Optional[Teleop] = None,
@@ -408,12 +535,15 @@ class IKWorker(threading.Thread):
         super().__init__(daemon=True)
         self.controller = controller
         self.robot = robot
-        self.publisher = publisher
+        self.publish_groups = publish_groups
         self.state_container = state_container
         self.node = node
         self.teleop = teleop
         self.teleop_loop = None
         self.latest_xr_state: Optional[XRState] = None
+        self._traj_pub_count: int = 0
+        self._nan_count: int = 0
+        self._last_log_time: float = 0.0
         self.new_state_event = threading.Event()
         self.running = True
 
@@ -431,18 +561,39 @@ class IKWorker(threading.Thread):
         self.state_container["ee_absolute_targets"] = targets
         self.new_state_event.set()
 
+    def _send_config_to_controllers(self, config: np.ndarray, duration_ns: int = int(5e8)) -> None:
+        """Publish a config to all trajectory controller groups."""
+        for pub, names, indices in self.publish_groups:
+            msg = JointTrajectory()
+            msg.header.stamp = Time(sec=0, nanosec=0)
+            msg.joint_names = names
+            point = JointTrajectoryPoint()
+            point.positions = [float(config[i]) for i in indices]
+            point.time_from_start = Duration(sec=0, nanosec=duration_ns)
+            msg.points = [point]
+            pub.publish(msg)
+
     def run(self):
         from teleop_xr.ik.control_mode import ControlMode
 
+        # Move robot from the all-zeros hardware default to the robot's
+        # default config.  All-zeros is typically a singularity for
+        # articulated arms, which causes the IK solver to return NaN.
+        time.sleep(2.0)
+        default_config = np.array(self.robot.get_default_config())
+        self._send_config_to_controllers(default_config, duration_ns=int(1e9))
+        self.state_container["q"] = default_config.copy()
+        self.node.get_logger().info(
+            "Sent default config to controllers (moving out of zero singularity)"
+        )
+        time.sleep(1.0)
+
         while self.running:
-            # Wait for new data
             if not self.new_state_event.wait(timeout=0.1):
                 continue
 
-            # Clear event immediately so we can detect new updates during processing
             self.new_state_event.clear()
 
-            # Grab the latest state (atomic assignment in Python)
             state = self.latest_xr_state
             if (
                 state is None
@@ -488,23 +639,41 @@ class IKWorker(threading.Thread):
                 if not was_active and is_active:
                     self.node.get_logger().info("IK engagement started")
 
-                if not np.array_equal(new_config, current_config):
+                if np.any(np.isnan(new_config)):
+                    self._nan_count += 1
+                    if self._nan_count <= 3 or self._nan_count % 50 == 0:
+                        self.node.get_logger().warning(
+                            f"IK returned NaN (count={self._nan_count}), "
+                            f"current_config has_nan={np.any(np.isnan(current_config))}, "
+                            f"resetting to default config"
+                        )
+                    new_config = np.array(self.robot.get_default_config())
+                    self.state_container["q"] = new_config.copy()
+                    self._send_config_to_controllers(new_config, duration_ns=int(5e8))
+                    self.controller.reset()
+                    continue
+
+                config_changed = not np.array_equal(new_config, current_config)
+                if config_changed:
                     self.state_container["q"] = new_config
 
-                    # Publish to ROS2
-                    msg = JointTrajectory()
-                    msg.header.stamp = self.node.get_clock().now().to_msg()
-                    msg.joint_names = self.robot.actuated_joint_names
+                    self._send_config_to_controllers(new_config, duration_ns=int(1e8))
 
-                    point = JointTrajectoryPoint()
-                    point.positions = [float(val) for val in new_config]
-                    point.time_from_start = Duration(sec=0, nanosec=int(1e7))  # 10ms
-                    msg.points = [point]
-
-                    self.publisher.publish(msg)
+                    self._traj_pub_count += 1
+                    now_t = time.perf_counter()
+                    if now_t - self._last_log_time > 2.0:
+                        delta = float(np.max(np.abs(new_config - current_config)))
+                        self.node.get_logger().info(
+                            f"Trajectory published {self._traj_pub_count}x, "
+                            f"max_delta={delta:.6f}, solve={dt * 1000:.1f}ms"
+                        )
+                        self._last_log_time = now_t
+                elif is_active and deadman_active:
+                    pass
 
             except Exception as e:
-                self.node.get_logger().error(f"Error in IK Worker: {e}")
+                import traceback
+                self.node.get_logger().error(f"Error in IK Worker: {e}\n{traceback.format_exc()}")
 
 
 def main():
@@ -584,7 +753,7 @@ def main():
         state_container["ee_absolute_targets"] = None
 
         # ROS2 Pub/Sub for IK
-        ik_pub = node.create_publisher(JointTrajectory, node.cli.output_topic, 10)
+        publish_groups = build_publish_groups(node, robot, node.cli)
 
         def joint_state_callback(msg: JointState):
             current_q = state_container["q"].copy()
@@ -619,10 +788,17 @@ def main():
         node.create_subscription(
             PoseArray, node.cli.ee_absolute_topic, ee_absolute_callback, 10
         )
-        ik_worker = IKWorker(controller, robot, ik_pub, state_container, node)
+        ik_worker = IKWorker(controller, robot, publish_groups, state_container, node)
         ik_worker.start()
     else:
         node.get_logger().info("ROS2 Node starting in Teleop mode")
+
+    # Gripper bridge (optional, for bimanual robots with separate gripper controllers)
+    gripper_bridge: Optional[GripperBridge] = None
+    if node.cli.left_gripper_topic or node.cli.right_gripper_topic:
+        gripper_bridge = GripperBridge(
+            node, node.cli.left_gripper_topic, node.cli.right_gripper_topic
+        )
 
     # Merge topics
     topics = {}
@@ -786,6 +962,9 @@ def main():
                 latency_msg.data = float(fetch_latency)
                 get_publisher(Float64, "xr/fetch_latency_ms").publish(latency_msg)
 
+            left_trigger = 0.0
+            right_trigger = 0.0
+
             for device in xr_state.get("devices", []) if xr_state else []:
                 role = device.get("role")
                 handed = device.get("handedness", "none")
@@ -808,7 +987,8 @@ def main():
                         tf_stamp,
                     )
 
-                    joy_payload, touched = build_joy(device.get("gamepad"))
+                    gamepad = device.get("gamepad")
+                    joy_payload, touched = build_joy(gamepad)
                     if joy_payload:
                         publish_joy(f"xr/controller_{handed}/joy", joy_payload, stamp)
                     if touched:
@@ -818,8 +998,20 @@ def main():
                             stamp,
                         )
 
+                    if gripper_bridge and gamepad:
+                        buttons = gamepad.get("buttons", [])
+                        if buttons:
+                            val = float(buttons[0].get("value", 0.0))
+                            if handed == "left":
+                                left_trigger = val
+                            elif handed == "right":
+                                right_trigger = val
+
                 if role == "hand":
                     publish_hand(device, stamp)
+
+            if gripper_bridge:
+                gripper_bridge.update(left_trigger, right_trigger)
         except Exception as exc:
             node.get_logger().warning(f"xr_state callback error: {exc}")
 
