@@ -23,6 +23,8 @@ from teleop_xr.ik_utils import (
     ensure_ik_dependencies,
     list_available_robots as _default_list_available_robots,
 )
+from teleop_xr.utils.joint_limiter import SmoothJointLimiter
+from teleop_xr.utils.config import get_config
 import transforms3d as t3d
 
 if TYPE_CHECKING:
@@ -67,7 +69,7 @@ try:
     from geometry_msgs.msg import Pose, PoseStamped, PoseArray, TransformStamped
     from sensor_msgs.msg import Joy, Image, CompressedImage, JointState
     from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-    from std_msgs.msg import Float64, String
+    from std_msgs.msg import Float64, Float64MultiArray, String
     from tf2_ros import TransformBroadcaster
     from builtin_interfaces.msg import Time, Duration
 
@@ -403,6 +405,10 @@ def build_publish_groups(
     """
     actuated = robot.actuated_joint_names
 
+    use_forward = "forward" in (cli.left_output_topic or "") or \
+                  "forward" in (cli.right_output_topic or "")
+    msg_type = Float64MultiArray if use_forward else JointTrajectory
+
     if cli.left_output_topic and cli.right_output_topic:
         left_names: list[str] = []
         left_indices: list[int] = []
@@ -423,24 +429,25 @@ def build_publish_groups(
         groups: list[tuple[Any, list[str], list[int]]] = []
         if left_names:
             left_pub = node.create_publisher(
-                JointTrajectory, cli.left_output_topic, 10
+                msg_type, cli.left_output_topic, 10
             )
             groups.append((left_pub, left_names, left_indices))
         if right_names:
             right_pub = node.create_publisher(
-                JointTrajectory, cli.right_output_topic, 10
+                msg_type, cli.right_output_topic, 10
             )
             groups.append((right_pub, right_names, right_indices))
 
         if groups:
+            mode_str = "forward_position" if use_forward else "joint_trajectory"
             node.get_logger().info(
-                f"Bimanual split mode: "
+                f"Bimanual split mode ({mode_str}): "
                 f"left={len(left_names)} joints -> {cli.left_output_topic}, "
                 f"right={len(right_names)} joints -> {cli.right_output_topic}"
             )
             return groups
 
-    pub = node.create_publisher(JointTrajectory, cli.output_topic, 10)
+    pub = node.create_publisher(msg_type, cli.output_topic, 10)
     return [(pub, list(actuated), list(range(len(actuated))))]
 
 
@@ -530,6 +537,7 @@ class IKWorker(threading.Thread):
         publish_groups: list[tuple[Any, list[str], list[int]]],
         state_container: dict,
         node: "rclpy.node.Node",
+        config: Any,
         teleop: Optional[Teleop] = None,
         q_lock: Optional[threading.Lock] = None,
     ):
@@ -539,59 +547,225 @@ class IKWorker(threading.Thread):
         self.publish_groups = publish_groups
         self.state_container = state_container
         self.node = node
+        self.config = config
         self.teleop = teleop
         self.q_lock = q_lock or threading.Lock()
+        self.state_lock = threading.Lock()  # 专门保护 state_container
         self.teleop_loop = None
         self.latest_xr_state: Optional[XRState] = None
         self._traj_pub_count: int = 0
         self._nan_count: int = 0
         self._last_log_time: float = 0.0
+        self._last_axes_log_time: float = 0.0
         self._commanded_q: Optional[np.ndarray] = None
-        self._max_joint_delta: float = 0.15
+        self._last_ik_output: Optional[np.ndarray] = None
+        self._use_forward_controller: bool = "forward" in (
+            node.cli.left_output_topic or node.cli.right_output_topic or ""
+        )
+
+        # Joint step limiting parameters (inspired by openarmx_teleop_vr_pico)
+        # These provide smooth motion and prevent jerky movements
+        self._joint_limiter = SmoothJointLimiter(
+            slow_max_step_deg=self.config.slow_max_step_deg,
+            fast_max_step_deg=self.config.fast_max_step_deg,
+            control_rate=self.config.control_rate,
+            softness=self.config.limiter_softness,
+        )
+
+        # Speed mode: False = slow/precision, True = fast
+        self._is_full_speed = False
+
+        # Legacy parameters (kept for backward compatibility)
+        self._max_joint_delta: float = self.config.max_joint_delta
+        self._min_joint_delta: float = self.config.min_joint_delta
+        self._max_drift: float = self.config.max_drift
+        self._traj_duration_ns: int = int(self.config.traj_duration_ms * 1e6)
+
+        # Enable smooth limiter by default
+        self._use_smooth_limiter = self.config.use_smooth_limiter
+
         self.new_state_event = threading.Event()
         self.running = True
+
+        self.node.get_logger().info(
+            f"IKWorker initialized: slow_step={self.config.slow_max_step_deg}°, "
+            f"fast_step={self.config.fast_max_step_deg}°, rate={self.config.control_rate}Hz, "
+            f"smooth_limiter={self._use_smooth_limiter}"
+        )
 
     def set_teleop_loop(self, loop):
         self.teleop_loop = loop
 
+    def set_speed_mode(self, is_full_speed: bool) -> None:
+        """Set the speed mode for joint limiting.
+
+        Args:
+            is_full_speed: True for fast mode, False for slow/precision mode.
+        """
+        self._is_full_speed = is_full_speed
+        self._joint_limiter.set_speed_mode(is_full_speed)
+
+    def _detect_speed_mode_from_state(self, state: XRState) -> bool:
+        """Detect speed mode from XR controller input.
+
+        Uses right controller thumbstick Y-axis to control speed mode.
+        Pushing the stick decisively enables fast mode.
+        Note: different WebXR devices map the right thumbstick Y axis to
+        different indices. We treat "up" as the fast-mode trigger.
+
+        Args:
+            state: The current XR state.
+
+        Returns:
+            True if fast mode should be enabled.
+        """
+        if state is None:
+            return self._is_full_speed
+
+        for device in state.devices:
+            if device.role and hasattr(device.role, 'value'):
+                is_controller = device.role.value == "controller"
+            else:
+                is_controller = str(device.role) == "controller"
+
+            if is_controller and device.gamepad:
+                # Check handedness
+                is_right = False
+                if device.handedness:
+                    if hasattr(device.handedness, 'value'):
+                        is_right = device.handedness.value == "right"
+                    else:
+                        is_right = str(device.handedness) == "right"
+
+                if is_right and len(device.gamepad.axes) > 1:
+                    # Debug (rate-limited): log right controller axes to verify
+                    # WebXR mapping/sign conventions on different headsets (e.g., Quest).
+                    try:
+                        now = time.time()
+                        if (now - self._last_axes_log_time) > 0.5:
+                            axes = [float(a) for a in device.gamepad.axes]
+                            buttons = []
+                            try:
+                                for b in (device.gamepad.buttons or [])[:8]:
+                                    buttons.append(
+                                        {
+                                            "p": bool(getattr(b, "pressed", False) or b.get("pressed", False)),
+                                            "t": bool(getattr(b, "touched", False) or b.get("touched", False)),
+                                            "v": float(getattr(b, "value", 0.0) or b.get("value", 0.0)),
+                                        }
+                                    )
+                            except Exception:
+                                buttons = ["<unavailable>"]
+                            self.node.get_logger().info(
+                                f"[xr] right gamepad axes={axes} buttons0-7={buttons}"
+                            )
+                            self._last_axes_log_time = now
+                    except Exception:
+                        # Never let debug logging break control
+                        pass
+
+                    # Right thumbstick Y-axis (index 1) controls speed
+                    axes = [float(a) for a in device.gamepad.axes]
+                    # Preferred (Quest/WebXR common): right thumbstick Y at index 3.
+                    # On Quest, pushing UP yields a negative value (≈ -1.0).
+                    if len(axes) > 3:
+                        return axes[3] < -0.5
+
+                    # Fallback (older mapping used by some devices): right thumbstick Y at index 1.
+                    if len(axes) > 1:
+                        return axes[1] > 0.5
+
+                    # Fallback: thumbstick press can be used to engage fast mode
+                    # (useful if axes are not reported by the headset/browser)
+                    try:
+                        buttons = device.gamepad.buttons or []
+                        if len(buttons) > 3:
+                            b3 = buttons[3]
+                            pressed = bool(
+                                getattr(b3, "pressed", False) or (b3.get("pressed", False) if isinstance(b3, dict) else False)
+                            )
+                            if pressed:
+                                return True
+                    except Exception:
+                        pass
+
+                    return False
+
+        return self._is_full_speed
+
     def update_state(self, state: XRState):
         """Thread-safe update of the latest state."""
-        self.latest_xr_state = state
+        with self.state_lock:
+            self.latest_xr_state = state
         self.new_state_event.set()
 
     def update_absolute_targets(
         self, targets: dict[str, dict[str, dict[str, float]]]
     ) -> None:
-        self.state_container["ee_absolute_targets"] = targets
+        with self.state_lock:
+            self.state_container["ee_absolute_targets"] = targets
         self.new_state_event.set()
 
-    def _send_config_to_controllers(self, config: np.ndarray, duration_ns: int = int(5e8)) -> None:
-        """Publish a config to all trajectory controller groups."""
+    def _send_config_to_controllers(
+        self,
+        config: np.ndarray,
+        duration_ns: int = int(5e8),
+    ) -> None:
+        """Publish a config to all controller groups (trajectory or forward)."""
         for pub, names, indices in self.publish_groups:
-            msg = JointTrajectory()
-            msg.header.stamp = Time(sec=0, nanosec=0)
-            msg.joint_names = names
-            point = JointTrajectoryPoint()
-            point.positions = [float(config[i]) for i in indices]
-            point.time_from_start = Duration(sec=0, nanosec=duration_ns)
-            msg.points = [point]
+            if self._use_forward_controller:
+                msg = Float64MultiArray()
+                msg.data = [float(config[i]) for i in indices]
+            else:
+                msg = JointTrajectory()
+                msg.header.stamp = Time(sec=0, nanosec=0)
+                msg.joint_names = names
+                point = JointTrajectoryPoint()
+                point.positions = [float(config[i]) for i in indices]
+                point.time_from_start = Duration(sec=0, nanosec=duration_ns)
+                msg.points = [point]
             pub.publish(msg)
 
     def run(self):
         from teleop_xr.ik.control_mode import ControlMode
 
-        # Move robot from the all-zeros hardware default to the robot's
-        # default config.  All-zeros is typically a singularity for
-        # articulated arms, which causes the IK solver to return NaN.
-        time.sleep(2.0)
+        # Wait for joint_state_callback to populate actual joint positions
+        # from the hardware (or mock) before commanding any motion.
+        self.node.get_logger().info(
+            "Waiting for joint state feedback before moving to initial position..."
+        )
+        deadline = time.monotonic() + 5.0
+        got_state = False
+        while time.monotonic() < deadline:
+            with self.q_lock:
+                q = self.state_container["q"]
+            if q is not None and np.any(q != 0.0):
+                got_state = True
+                break
+            time.sleep(0.1)
+
+        if not got_state:
+            self.node.get_logger().warning(
+                "No non-zero joint state received within 5 s, assuming zero start"
+            )
+
         default_config = np.array(self.robot.get_default_config())
-        self._send_config_to_controllers(default_config, duration_ns=int(1e9))
+        with self.q_lock:
+            current_q = self.state_container["q"].copy()
+        max_travel = float(np.max(np.abs(default_config - current_q)))
+
+        # Scale duration to the largest joint displacement (min 0.5 s, max 3 s)
+        move_duration_s = np.clip(max_travel / 0.5, 0.5, 3.0)
+        move_duration_ns = int(move_duration_s * 1e9)
+
+        self.node.get_logger().info(
+            f"Moving to initial position (max_travel={max_travel:.3f} rad, "
+            f"duration={move_duration_s:.2f} s)"
+        )
+        self._send_config_to_controllers(default_config, duration_ns=move_duration_ns)
         with self.q_lock:
             self.state_container["q"] = default_config.copy()
-        self.node.get_logger().info(
-            "Sent default config to controllers (moving out of zero singularity)"
-        )
-        time.sleep(1.0)
+        time.sleep(move_duration_s + 0.5)
 
         while self.running:
             if not self.new_state_event.wait(timeout=0.1):
@@ -626,7 +800,8 @@ class IKWorker(threading.Thread):
                         self.state_container["solve_time"] = 0.0
                         self.state_container["active"] = self.controller.active
                         continue
-                    new_config = np.array(self.controller.step(state, current_config))
+                    ik_seed = self._last_ik_output if self._last_ik_output is not None else current_config
+                    new_config = np.array(self.controller.step(state, ik_seed))
                 else:
                     if self.controller.get_mode() != ControlMode.EE_ABSOLUTE:
                         self.controller.set_mode(ControlMode.EE_ABSOLUTE)
@@ -648,45 +823,82 @@ class IKWorker(threading.Thread):
                 is_active = self.controller.active
 
                 if not was_active and is_active:
+                    self._last_ik_output = None
                     self.node.get_logger().info("IK engagement started")
 
-                if np.any(np.isnan(new_config)):
+                # Check for invalid values (NaN or Inf)
+                if not np.all(np.isfinite(new_config)):
                     self._nan_count += 1
                     if self._nan_count <= 3 or self._nan_count % 50 == 0:
                         self.node.get_logger().warning(
-                            f"IK returned NaN (count={self._nan_count}), "
-                            f"resetting to default config"
+                            f"IK returned invalid values (count={self._nan_count}), "
+                            f"holding current position"
                         )
-                    new_config = np.array(self.robot.get_default_config())
-                    self._commanded_q = new_config.copy()
-                    with self.q_lock:
-                        self.state_container["q"] = new_config.copy()
-                    self._send_config_to_controllers(new_config, duration_ns=int(5e8))
+                    self._send_config_to_controllers(current_config, duration_ns=int(1e8))
                     self.controller.reset()
                     continue
 
-                delta = new_config - current_config
+                self._last_ik_output = new_config.copy()
+
+                # Detect and update speed mode from XR input
+                if state is not None:
+                    new_speed_mode = self._detect_speed_mode_from_state(state)
+                    if new_speed_mode != self._is_full_speed:
+                        self.set_speed_mode(new_speed_mode)
+
+                # Apply smooth joint step limiting
+                if self._use_smooth_limiter:
+                    target = self._joint_limiter.limit(current_config, new_config)
+                else:
+                    # Legacy hard clamping
+                    delta = new_config - current_config
+                    max_abs_delta = float(np.max(np.abs(delta)))
+                    clamped = max_abs_delta > self._max_joint_delta
+                    if clamped:
+                        scale = self._max_joint_delta / max_abs_delta
+                        target = current_config + delta * scale
+                    else:
+                        target = current_config + delta
+
+                # Apply drift limiting to prevent accumulated error
+                with self.q_lock:
+                    hw_q = self.state_container.get("hw_q")
+                if hw_q is not None:
+                    drift = target - hw_q
+                    drift_mag = float(np.max(np.abs(drift)))
+                    if drift_mag > self._max_drift:
+                        target = hw_q + drift * (self._max_drift / drift_mag)
+
+                # Calculate actual delta for logging
+                delta = target - current_config
                 max_abs_delta = float(np.max(np.abs(delta)))
-                if max_abs_delta > self._max_joint_delta:
-                    scale = self._max_joint_delta / max_abs_delta
-                    new_config = current_config + delta * scale
 
-                config_changed = not np.array_equal(new_config, current_config)
+                config_changed = max_abs_delta > self._min_joint_delta
                 if config_changed:
-                    self._commanded_q = new_config.copy()
+                    self._commanded_q = target.copy()
                     with self.q_lock:
-                        self.state_container["q"] = new_config
+                        self.state_container["q"] = target
 
-                    self._send_config_to_controllers(new_config, duration_ns=int(2e7))
+                    self._send_config_to_controllers(
+                        target,
+                        duration_ns=self._traj_duration_ns,
+                    )
 
                     self._traj_pub_count += 1
                     now_t = time.perf_counter()
                     if now_t - self._last_log_time > 2.0:
+                        trk_err = 0.0
+                        if hw_q is not None:
+                            trk_err = float(np.max(np.abs(target - hw_q)))
+                        ctrl = "fwd" if self._use_forward_controller else "traj"
+                        speed_mode = "FAST" if self._is_full_speed else "SLOW"
                         self.node.get_logger().info(
-                            f"Trajectory published {self._traj_pub_count}x, "
-                            f"max_delta={max_abs_delta:.6f}, "
-                            f"clamped={'Y' if max_abs_delta > self._max_joint_delta else 'N'}, "
-                            f"solve={dt * 1000:.1f}ms"
+                            f"[{ctrl}] pub={self._traj_pub_count}, "
+                            f"delta={max_abs_delta:.4f}, "
+                            f"trk_err={trk_err:.4f}, "
+                            f"drift_lim={self._max_drift:.3f}, "
+                            f"solve={dt * 1000:.1f}ms, "
+                            f"mode={speed_mode}"
                         )
                         self._last_log_time = now_t
                 elif is_active and deadman_active:
@@ -767,10 +979,22 @@ def main():
             f"Initializing {robot_cls.__name__} with args: {robot_args}"
         )
         robot = robot_cls(**robot_args)
-        solver = PyrokiSolver(robot)
-        controller = IKController(robot, solver)
+
+        # Load centralized configuration
+        config = get_config()
+        
+        # IK solver parameters
+        solver = PyrokiSolver(
+            robot, 
+            max_iterations=config.ik_max_iterations,
+            gtol=config.ik_gtol,
+            ftol=config.ik_ftol
+        )
+
+        # Filter weights
+        controller = IKController(robot, solver, filter_weights=config.filter_weights)
         controller.set_mode("ee_absolute")
-        state_container["q"] = np.array(robot.get_default_config())
+        state_container["q"] = np.zeros(len(robot.actuated_joint_names))
         state_container["deadman_active"] = False
         state_container["ee_absolute_targets"] = None
 
@@ -780,13 +1004,23 @@ def main():
         def joint_state_callback(msg: JointState):
             with q_lock:
                 current_q = state_container["q"].copy()
+                prev_hw = state_container.get("hw_q")
+            
             actuated_names = robot.actuated_joint_names
+            
+            # 预构建名称到索引的映射以提高性能 O(n+m) → O(n)
+            name_to_idx = {name: i for i, name in enumerate(msg.name)}
+            
+            hw_q = prev_hw.copy() if prev_hw is not None else np.zeros(len(actuated_names))
             for i, name in enumerate(actuated_names):
-                if name in msg.name:
-                    idx = msg.name.index(name)
+                if name in name_to_idx:
+                    idx = name_to_idx[name]
                     current_q[i] = msg.position[idx]
+                    hw_q[i] = msg.position[idx]
+            
             with q_lock:
                 state_container["q"] = current_q
+                state_container["hw_q"] = hw_q
 
             if ik_worker and ik_worker.teleop and ik_worker.teleop_loop:
                 joint_dict = dict(
@@ -812,7 +1046,15 @@ def main():
         node.create_subscription(
             PoseArray, node.cli.ee_absolute_topic, ee_absolute_callback, 10
         )
-        ik_worker = IKWorker(controller, robot, publish_groups, state_container, node, q_lock=q_lock)
+        ik_worker = IKWorker(
+            controller,
+            robot,
+            publish_groups,
+            state_container,
+            node,
+            config=config,
+            q_lock=q_lock,
+        )
         ik_worker.start()
     else:
         node.get_logger().info("ROS2 Node starting in Teleop mode")

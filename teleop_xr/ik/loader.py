@@ -1,7 +1,6 @@
 import importlib
 import importlib.metadata
 from teleop_xr.ik.robot import BaseRobot
-from teleop_xr.ik.robots.h1_2 import UnitreeH1Robot
 
 
 class RobotLoadError(Exception):
@@ -34,6 +33,7 @@ def load_robot_class(robot_spec: str | None = None) -> type[BaseRobot]:
         RobotLoadError: If the robot class cannot be loaded or is invalid.
     """
     if robot_spec is None:
+        from teleop_xr.ik.robots.h1_2 import UnitreeH1Robot
         return UnitreeH1Robot
 
     # 2. Entry point discovery

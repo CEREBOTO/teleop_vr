@@ -59,7 +59,9 @@ run_teleop_real() {
     source /opt/ros/humble/setup.bash
     source ~/ros2_ws/install/setup.bash
     export PATH="$HOME/.local/bin:$PATH"
-    export PYTHONPATH="/tmp/pyroki_clone/src:${PYTHONPATH:-}"
+    PYROKI_SRC="$(cd "$SCRIPT_DIR/../.." && pwd)/pyroki_clone/src"
+    export PYTHONPATH="${PYROKI_SRC}:${PYTHONPATH:-}"
+    export TELEOP_TRAJ_DURATION_MS="${TELEOP_TRAJ_DURATION_MS:-50}"
 
     setup_display
 
@@ -85,11 +87,14 @@ run_teleop_real() {
     fi
 
     echo ""
-    echo "[1/3] Configuring CAN interfaces..."
-    sudo openarm-can-configure-socketcan "$RIGHT_CAN" || echo "WARNING: Failed to configure $RIGHT_CAN"
-    sudo openarm-can-configure-socketcan "$LEFT_CAN"  || echo "WARNING: Failed to configure $LEFT_CAN"
+    echo "[1/3] Configuring CAN-FD interfaces..."
+    sudo openarm-can-configure-socketcan "$RIGHT_CAN" -fd || echo "WARNING: Failed to configure $RIGHT_CAN"
+    sudo openarm-can-configure-socketcan "$LEFT_CAN" -fd  || echo "WARNING: Failed to configure $LEFT_CAN"
+    echo "CAN status:"
+    ip -details link show "$RIGHT_CAN" 2>/dev/null | head -3 || true
+    ip -details link show "$LEFT_CAN" 2>/dev/null | head -3 || true
 
-    echo "[2/3] Launching OpenArm bimanual with real hardware..."
+    echo "[2/4] Launching OpenArm bimanual with real hardware..."
     ros2 launch openarm_bringup openarm.bimanual.launch.py \
       right_can_interface:="$RIGHT_CAN" \
       left_can_interface:="$LEFT_CAN" 2>&1 &

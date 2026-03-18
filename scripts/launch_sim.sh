@@ -53,7 +53,8 @@ run_teleop() {
     source /opt/ros/humble/setup.bash
     source ~/ros2_ws/install/setup.bash
     export PATH="$HOME/.local/bin:$PATH"
-    export PYTHONPATH="/tmp/pyroki_clone/src:${PYTHONPATH:-}"
+    PYROKI_SRC="$(cd "$SCRIPT_DIR/../.." && pwd)/pyroki_clone/src"
+    export PYTHONPATH="${PYROKI_SRC}:${PYTHONPATH:-}"
 
     setup_display
 

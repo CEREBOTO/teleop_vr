@@ -17,4 +17,9 @@ pkill -f "teleop_xr.ros2" 2>/dev/null && echo "  Killed teleop_xr"
 pkill -f "openarm.bimanual.launch" 2>/dev/null && echo "  Killed ros2 launch"
 pkill -f "ros2_control_node" 2>/dev/null && echo "  Killed ros2_control_node"
 
+# Wait briefly, then force-kill any survivors (releases GPU memory)
+sleep 1
+pkill -9 -f "teleop_xr.ros2" 2>/dev/null && echo "  Force-killed teleop_xr"
+pkill -9 -f "openarm.bimanual.launch" 2>/dev/null && echo "  Force-killed ros2 launch"
+
 echo "Done."

@@ -373,6 +373,9 @@ class IKController:
                 fk_poses = self.robot.forward_kinematics(jnp.asarray(q_current))
                 self.snapshot_robot = {k: fk_poses[k] for k in required_keys}
 
+                if self.filter is not None:
+                    self.filter.warm_reset(q_current)
+
                 logger.info(f"[IKController] Initial Robot FK: {self.snapshot_robot}")
                 return q_current
 

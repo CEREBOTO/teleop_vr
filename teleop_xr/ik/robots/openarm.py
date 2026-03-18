@@ -112,20 +112,21 @@ class OpenArmRobot(BaseRobot):
     @override
     def get_default_config(self) -> jax.Array:
         joint_names = self.actuated_joint_names
-        jnp.zeros(len(joint_names))
 
+        # Matches openarm_teleop INITIAL_POSITION: {0,0,0, PI/5, 0,0,0, 0}
+        _ELBOW_INIT = float(jnp.pi / 5.0)
         default_pose = {
             "openarm_left_joint1": 0.0,
-            "openarm_left_joint2": -0.8,
+            "openarm_left_joint2": 0.0,
             "openarm_left_joint3": 0.0,
-            "openarm_left_joint4": 1.2,
+            "openarm_left_joint4": _ELBOW_INIT,
             "openarm_left_joint5": 0.0,
             "openarm_left_joint6": 0.0,
             "openarm_left_joint7": 0.0,
             "openarm_right_joint1": 0.0,
-            "openarm_right_joint2": 0.8,
+            "openarm_right_joint2": 0.0,
             "openarm_right_joint3": 0.0,
-            "openarm_right_joint4": 1.2,
+            "openarm_right_joint4": _ELBOW_INIT,
             "openarm_right_joint5": 0.0,
             "openarm_right_joint6": 0.0,
             "openarm_right_joint7": 0.0,

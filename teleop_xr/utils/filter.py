@@ -30,6 +30,11 @@ class WeightedMovingFilter:
         self._data_queue = []
         self._filtered_data = None
 
+    def warm_reset(self, fill_value: np.ndarray) -> None:
+        """Reset and pre-fill queue so filtered output is available immediately."""
+        self._data_queue = [fill_value.copy() for _ in range(self._window_size)]
+        self._filtered_data = fill_value.copy()
+
     def add_data(self, new_data: np.ndarray) -> None:
         assert len(new_data) == self._data_size
 

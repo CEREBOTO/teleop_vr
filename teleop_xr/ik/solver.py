@@ -2,9 +2,16 @@ import jax
 import jax.numpy as jnp
 import jaxls
 import jaxlie
+import os
 from typing import Callable
 from loguru import logger
 from teleop_xr.ik.robot import BaseRobot
+
+
+# Default IK solver parameters (can be overridden via environment variables)
+DEFAULT_MAX_ITERATIONS = int(os.environ.get("TELEOP_IK_MAX_ITERATIONS", "10"))
+DEFAULT_GTOL = float(os.environ.get("TELEOP_IK_GTOL", "1e-4"))
+DEFAULT_FTOL = float(os.environ.get("TELEOP_IK_FTOL", "1e-6"))
 
 
 class PyrokiSolver:
@@ -24,18 +31,40 @@ class PyrokiSolver:
     warmup_complete: bool
     warmup_error: str | None
     warmed_target_patterns: tuple[tuple[bool, bool, bool], ...]
+    max_iterations: int
+    gtol: float
+    ftol: float
 
-    def __init__(self, robot: BaseRobot):
+    def __init__(
+        self,
+        robot: BaseRobot,
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
+        gtol: float = DEFAULT_GTOL,
+        ftol: float = DEFAULT_FTOL,
+    ):
         """
         Initialize the solver with a robot model.
 
         Args:
             robot: The robot model providing kinematic info and costs.
+            max_iterations: Maximum number of optimization iterations per solve.
+                           Higher values give more accurate solutions but take longer.
+                           Default is 10 (can be set via TELEOP_IK_MAX_ITERATIONS env var).
+            gtol: Gradient tolerance for convergence. Default 1e-4.
+            ftol: Function value tolerance for convergence. Default 1e-6.
         """
         self.robot = robot
         self.warmup_complete = False
         self.warmup_error = None
         self.warmed_target_patterns = tuple()
+        self.max_iterations = max_iterations
+        self.gtol = gtol
+        self.ftol = ftol
+
+        logger.info(
+            f"PyrokiSolver initialized: max_iter={max_iterations}, "
+            f"gtol={gtol}, ftol={ftol}"
+        )
 
         # JIT compile the solve function
         self._jit_solve = jax.jit(self._solve_internal)
@@ -89,7 +118,9 @@ class PyrokiSolver:
             verbose=False,
             linear_solver="dense_cholesky",
             trust_region=None,
-            termination=jaxls.TerminationConfig(max_iterations=3),
+            termination=jaxls.TerminationConfig(
+                max_iterations=self.max_iterations,
+            ),
         )
 
         # Return the optimized joint configuration for the first (and only) timestep
