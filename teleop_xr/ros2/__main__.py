@@ -496,6 +496,46 @@ class GripperBridge:
                 "Install with: sudo apt install ros-${ROS_DISTRO}-control-msgs"
             )
 
+    def open_grippers(self, timeout_sec: float = 5.0) -> None:
+        """Send open command to both grippers on startup.
+
+        This ensures grippers start in a known open state rather than
+        whatever state they were left in previously.
+
+        Args:
+            timeout_sec: Maximum time to wait for action servers.
+        """
+        import time as time_module
+
+        # Wait for action servers to be ready
+        deadline = time_module.monotonic() + timeout_sec
+
+        if self._left_client:
+            while not self._left_client.server_is_ready():
+                if time_module.monotonic() > deadline:
+                    self.node.get_logger().warning(
+                        "Left gripper action server not ready, skipping open"
+                    )
+                    break
+                time_module.sleep(0.1)
+            else:
+                self._send_goal(self._left_client, 0.0)  # trigger=0 -> open
+                self._last_left = 0.0
+                self.node.get_logger().info("Left gripper opened on startup")
+
+        if self._right_client:
+            while not self._right_client.server_is_ready():
+                if time_module.monotonic() > deadline:
+                    self.node.get_logger().warning(
+                        "Right gripper action server not ready, skipping open"
+                    )
+                    break
+                time_module.sleep(0.1)
+            else:
+                self._send_goal(self._right_client, 0.0)  # trigger=0 -> open
+                self._last_right = 0.0
+                self.node.get_logger().info("Right gripper opened on startup")
+
     def update(self, left_trigger: float, right_trigger: float) -> None:
         """Send gripper goals when trigger value changes beyond threshold."""
         if self._left_client and abs(left_trigger - self._last_left) > self._threshold:
@@ -784,11 +824,16 @@ class IKWorker(threading.Thread):
                 was_active = self.controller.active
                 deadman_active = bool(self.state_container.get("deadman_active", False))
 
+                with self.q_lock:
+                    state_q = self.state_container["q"].copy()
+                    hw_q_for_seed = self.state_container.get("hw_q")
+                    if hw_q_for_seed is not None:
+                        hw_q_for_seed = hw_q_for_seed.copy()
+
                 if deadman_active and self._commanded_q is not None:
                     current_config = self._commanded_q.copy()
                 else:
-                    with self.q_lock:
-                        current_config = self.state_container["q"].copy()
+                    current_config = state_q
                     self._commanded_q = current_config.copy()
 
                 t0 = time.perf_counter()
@@ -800,7 +845,15 @@ class IKWorker(threading.Thread):
                         self.state_container["solve_time"] = 0.0
                         self.state_container["active"] = self.controller.active
                         continue
-                    ik_seed = self._last_ik_output if self._last_ik_output is not None else current_config
+                    # Use hardware actual position as IK seed to prevent
+                    # position jumps caused by drift between commanded and
+                    # actual joint state.
+                    if hw_q_for_seed is not None:
+                        ik_seed = hw_q_for_seed
+                    elif self._last_ik_output is not None:
+                        ik_seed = self._last_ik_output
+                    else:
+                        ik_seed = current_config
                     new_config = np.array(self.controller.step(state, ik_seed))
                 else:
                     if self.controller.get_mode() != ControlMode.EE_ABSOLUTE:
@@ -1065,6 +1118,9 @@ def main():
         gripper_bridge = GripperBridge(
             node, node.cli.left_gripper_topic, node.cli.right_gripper_topic
         )
+        # Open grippers on startup so they start in a known open state
+        node.get_logger().info("Opening grippers on startup...")
+        gripper_bridge.open_grippers(timeout_sec=10.0)
 
     # Merge topics
     topics = {}

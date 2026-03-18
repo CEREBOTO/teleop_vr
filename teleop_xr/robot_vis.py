@@ -58,6 +58,7 @@ class RobotVisModule:
 
             elif "package://" in file_path:
                 clean_path = file_path.split("package://")[-1]
+                self.logger.debug(f"Package path request: {clean_path}")
 
                 # Try ROS 2 resolution
                 resolved = False
@@ -67,21 +68,46 @@ class RobotVisModule:
                     parts = clean_path.split("/")
                     pkg_name = parts[0]
                     rel_path = "/".join(parts[1:])
-                    pkg_path = get_package_share_directory(pkg_name)
-                    ros_path = os.path.join(pkg_path, rel_path)
-                    if os.path.exists(ros_path):
-                        full_path = ros_path
-                        resolved = True
-                except Exception:
+                    
+                    # Try to find the package in common locations
+                    pkg_paths_to_try = []
+                    
+                    # First try standard ROS 2 package resolution
+                    try:
+                        pkg_path = get_package_share_directory(pkg_name)
+                        pkg_paths_to_try.append(pkg_path)
+                        self.logger.debug(f"Found package via ament: {pkg_path}")
+                    except Exception as e:
+                        self.logger.debug(f"ament_index failed for {pkg_name}: {e}")
+                        pass
+                    
+                    # Also try workspace install directories (hardcoded for common setups)
+                    for ws_base in [os.path.expanduser("~/ros2_ws"), "/home/cereboto/ros2_ws"]:
+                        ws_install = os.path.join(ws_base, "install", pkg_name, "share", pkg_name)
+                        if os.path.isdir(ws_install):
+                            pkg_paths_to_try.insert(0, ws_install)  # Try workspace first
+                            self.logger.debug(f"Found package in workspace: {ws_install}")
+                    
+                    # Try each potential package path
+                    for pkg_path in pkg_paths_to_try:
+                        ros_path = os.path.join(pkg_path, rel_path)
+                        self.logger.debug(f"Trying path: {ros_path}")
+                        if os.path.exists(ros_path):
+                            full_path = ros_path
+                            resolved = True
+                            self.logger.info(f"Resolved package path: {full_path}")
+                            break
+                except Exception as e:
+                    self.logger.error(f"ROS 2 package resolution error: {e}")
                     pass
 
                 if not resolved:
+                    self.logger.warning(
+                        f"Could not resolve package path: {file_path}"
+                    )
                     if self.config.mesh_path:
                         full_path = os.path.join(self.config.mesh_path, clean_path)
                     else:
-                        self.logger.warning(
-                            f"Request for package resource '{file_path}' but 'mesh_path' is not configured."
-                        )
                         full_path = clean_path
             else:
                 # Try relative to URDF directory first
