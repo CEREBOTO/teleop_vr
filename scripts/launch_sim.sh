@@ -51,10 +51,15 @@ setup_display() {
 
 run_teleop() {
     source /opt/ros/humble/setup.bash
-    source ~/ros2_ws/install/setup.bash
+    # TODO: Create ~/ros2_ws with openarm_bringup if missing (see setup below)
+    source ~/ros2_ws/install/setup.bash 2>/dev/null || echo "WARNING: ~/ros2_ws not found. Run setup first."
+
     export PATH="$HOME/.local/bin:$PATH"
+
+    # Set PYTHONPATH for local teleop_xr package and pyroki_clone (no pip install needed)
+    TELEOP_XR_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     PYROKI_SRC="$(cd "$SCRIPT_DIR/../.." && pwd)/pyroki_clone/src"
-    export PYTHONPATH="${PYROKI_SRC}:${PYTHONPATH:-}"
+    export PYTHONPATH="${TELEOP_XR_ROOT}:${PYROKI_SRC}:${PYTHONPATH:-}"
 
     setup_display
 

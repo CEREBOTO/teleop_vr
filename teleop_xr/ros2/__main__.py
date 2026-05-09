@@ -68,16 +68,19 @@ try:
     from rclpy.node import Node
     from geometry_msgs.msg import Pose, PoseStamped, PoseArray, TransformStamped
     from sensor_msgs.msg import Joy, Image, CompressedImage, JointState
-    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+    from trajectory_msgs.msg import (  # type: ignore[no-redef]
+        JointTrajectory,  # noqa: F811
+        JointTrajectoryPoint,  # noqa: F811
+    )
     from std_msgs.msg import Float64, Float64MultiArray, String
     from tf2_ros import TransformBroadcaster
-    from builtin_interfaces.msg import Time, Duration
+    from builtin_interfaces.msg import Time
 
     try:
         from cv_bridge import CvBridge
 
         HAS_CV_BRIDGE = True
-    except ImportError:
+    except Exception:
         HAS_CV_BRIDGE = False
 except ImportError as exc:
     ROS_AVAILABLE = False
@@ -395,19 +398,16 @@ def build_publish_groups(
     robot: "BaseRobot",
     cli: "Ros2CLI",
 ) -> list[tuple[Any, list[str], list[int]]]:
-    """Build joint publish groups from CLI configuration.
+    """Build forward-command publish groups from CLI configuration.
 
     In split mode (left/right output topics set), arm joints are partitioned
     into left/right groups and gripper joints are excluded (handled separately).
     In single-topic mode, all actuated joints are published together.
 
+    Always uses Float64MultiArray (forward_command_controller position interface).
     Returns list of (publisher, joint_names, joint_indices) tuples.
     """
     actuated = robot.actuated_joint_names
-
-    use_forward = "forward" in (cli.left_output_topic or "") or \
-                  "forward" in (cli.right_output_topic or "")
-    msg_type = Float64MultiArray if use_forward else JointTrajectory
 
     if cli.left_output_topic and cli.right_output_topic:
         left_names: list[str] = []
@@ -429,25 +429,24 @@ def build_publish_groups(
         groups: list[tuple[Any, list[str], list[int]]] = []
         if left_names:
             left_pub = node.create_publisher(
-                msg_type, cli.left_output_topic, 10
+                Float64MultiArray, cli.left_output_topic, 1
             )
             groups.append((left_pub, left_names, left_indices))
         if right_names:
             right_pub = node.create_publisher(
-                msg_type, cli.right_output_topic, 10
+                Float64MultiArray, cli.right_output_topic, 1
             )
             groups.append((right_pub, right_names, right_indices))
 
         if groups:
-            mode_str = "forward_position" if use_forward else "joint_trajectory"
             node.get_logger().info(
-                f"Bimanual split mode ({mode_str}): "
+                f"Bimanual split mode (forward_position): "
                 f"left={len(left_names)} joints -> {cli.left_output_topic}, "
                 f"right={len(right_names)} joints -> {cli.right_output_topic}"
             )
             return groups
 
-    pub = node.create_publisher(msg_type, cli.output_topic, 10)
+    pub = node.create_publisher(Float64MultiArray, cli.output_topic, 1)
     return [(pub, list(actuated), list(range(len(actuated))))]
 
 
@@ -567,7 +566,7 @@ class IKWorker(threading.Thread):
     """
     Dedicated worker thread for IK calculations.
     Consumes the latest available XRState and processes it.
-    Publishes JointTrajectory messages to ROS2.
+    Publishes Float64MultiArray position commands to ROS2 via ForwardCommandController.
     """
 
     def __init__(
@@ -588,20 +587,35 @@ class IKWorker(threading.Thread):
         self.state_container = state_container
         self.node = node
         self.config = config
+        # Shutdown gate shared with main thread
+        self._shutdown_event: threading.Event = state_container.get("shutdown_event", threading.Event())
         self.teleop = teleop
         self.q_lock = q_lock or threading.Lock()
         self.state_lock = threading.Lock()  # 专门保护 state_container
         self.teleop_loop = None
         self.latest_xr_state: Optional[XRState] = None
         self._traj_pub_count: int = 0
+        self._last_traj_count: int = 0
         self._nan_count: int = 0
         self._last_log_time: float = 0.0
         self._last_axes_log_time: float = 0.0
         self._commanded_q: Optional[np.ndarray] = None
         self._last_ik_output: Optional[np.ndarray] = None
-        self._use_forward_controller: bool = "forward" in (
-            node.cli.left_output_topic or node.cli.right_output_topic or ""
+
+        # Rate limiter: ~50 Hz servo (tunable via env vars)
+        self._last_publish_time: float = 0.0
+        self._min_publish_interval: float = float(
+            os.environ.get("TELEOP_MIN_PUBLISH_INTERVAL", "0.02")
         )
+        self._last_ik_time: float = 0.0
+        self._min_ik_interval: float = float(
+            os.environ.get("TELEOP_MIN_IK_INTERVAL", "0.02")
+        )
+
+        # Realtime telemetry counters
+        self._skipped_frames: int = 0
+        self._ik_skips: int = 0
+        self._loop_overruns: int = 0
 
         # Joint step limiting parameters (inspired by openarmx_teleop_vr_pico)
         # These provide smooth motion and prevent jerky movements
@@ -619,7 +633,6 @@ class IKWorker(threading.Thread):
         self._max_joint_delta: float = self.config.max_joint_delta
         self._min_joint_delta: float = self.config.min_joint_delta
         self._max_drift: float = self.config.max_drift
-        self._traj_duration_ns: int = int(self.config.traj_duration_ms * 1e6)
 
         # Enable smooth limiter by default
         self._use_smooth_limiter = self.config.use_smooth_limiter
@@ -632,6 +645,36 @@ class IKWorker(threading.Thread):
             f"fast_step={self.config.fast_max_step_deg}°, rate={self.config.control_rate}Hz, "
             f"smooth_limiter={self._use_smooth_limiter}"
         )
+
+    def _safe_log_info(self, msg: str) -> None:
+        if self._shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            self.node.get_logger().info(msg)
+        except Exception:
+            pass
+
+    def _safe_log_warn(self, msg: str) -> None:
+        if self._shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            self.node.get_logger().warning(msg)
+        except Exception:
+            pass
+
+    def _safe_log_error(self, msg: str) -> None:
+        if self._shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            self.node.get_logger().error(msg)
+        except Exception:
+            pass
 
     def set_teleop_loop(self, loop):
         self.teleop_loop = loop
@@ -749,22 +792,26 @@ class IKWorker(threading.Thread):
     def _send_config_to_controllers(
         self,
         config: np.ndarray,
-        duration_ns: int = int(5e8),
     ) -> None:
-        """Publish a config to all controller groups (trajectory or forward)."""
+        """Publish direct joint position commands via ForwardCommandController.
+        
+        Each call sends the latest IK solution as a Float64MultiArray
+        on the per-arm command topic. No trajectory interpolation,
+        no duration, no spline — pure realtime joint servo.
+        """
+        if not self.running:
+            return
+        if self._shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
         for pub, names, indices in self.publish_groups:
-            if self._use_forward_controller:
+            try:
                 msg = Float64MultiArray()
                 msg.data = [float(config[i]) for i in indices]
-            else:
-                msg = JointTrajectory()
-                msg.header.stamp = Time(sec=0, nanosec=0)
-                msg.joint_names = names
-                point = JointTrajectoryPoint()
-                point.positions = [float(config[i]) for i in indices]
-                point.time_from_start = Duration(sec=0, nanosec=duration_ns)
-                msg.points = [point]
-            pub.publish(msg)
+                pub.publish(msg)
+            except Exception:
+                pass  # node already destroyed during shutdown
 
     def run(self):
         from teleop_xr.ik.control_mode import ControlMode
@@ -794,18 +841,32 @@ class IKWorker(threading.Thread):
             current_q = self.state_container["q"].copy()
         max_travel = float(np.max(np.abs(default_config - current_q)))
 
-        # Scale duration to the largest joint displacement (min 0.5 s, max 3 s)
-        move_duration_s = np.clip(max_travel / 0.5, 0.5, 3.0)
-        move_duration_ns = int(move_duration_s * 1e9)
+        # Scale duration to the largest joint displacement (min 2 s, max 4 s)
+        move_duration_s = float(np.clip(max_travel / 0.35, 2.0, 4.0))
 
         self.node.get_logger().info(
             f"Moving to initial position (max_travel={max_travel:.3f} rad, "
             f"duration={move_duration_s:.2f} s)"
         )
-        self._send_config_to_controllers(default_config, duration_ns=move_duration_ns)
+
+        # Joint-space interpolation: current → ready pose, ~30 Hz steps.
+        # Avoids the "instant jerk" of a single-step command while keeping
+        # the realtime teleop loop (IK/engage/velocity-clamp) untouched.
+        step_count = int(move_duration_s * 30)  # ~30 Hz
+        if step_count < 2:
+            step_count = 2
+        dt = move_duration_s / step_count
+        start_q = current_q.copy()
+        for i in range(step_count + 1):
+            if not self.running:
+                break
+            alpha = i / step_count
+            q = (1.0 - alpha) * start_q + alpha * default_config
+            self._send_config_to_controllers(q)
+            if i < step_count:
+                time.sleep(dt)
         with self.q_lock:
             self.state_container["q"] = default_config.copy()
-        time.sleep(move_duration_s + 0.5)
 
         while self.running:
             if not self.new_state_event.wait(timeout=0.1):
@@ -821,6 +882,7 @@ class IKWorker(threading.Thread):
                 continue
 
             try:
+                t0_start = time.perf_counter()
                 was_active = self.controller.active
                 deadman_active = bool(self.state_container.get("deadman_active", False))
 
@@ -837,6 +899,16 @@ class IKWorker(threading.Thread):
                     self._commanded_q = current_config.copy()
 
                 t0 = time.perf_counter()
+
+                # ---- IK rate limit: prevent solve backlog ----
+                # If XR input arrives faster than 30Hz, skip the solve
+                # to avoid building a queue of stale IK results.
+                if deadman_active and state is not None:
+                    if t0 - self._last_ik_time < self._min_ik_interval:
+                        self._ik_skips += 1
+                        continue
+                    self._last_ik_time = t0
+
                 if deadman_active:
                     self.state_container["ee_absolute_targets"] = None
                     if self.controller.get_mode() != ControlMode.TELEOP:
@@ -877,48 +949,34 @@ class IKWorker(threading.Thread):
 
                 if not was_active and is_active:
                     self._last_ik_output = None
-                    self.node.get_logger().info("IK engagement started")
+                    self._safe_log_info("IK engagement started")
 
                 # Check for invalid values (NaN or Inf)
                 if not np.all(np.isfinite(new_config)):
                     self._nan_count += 1
                     if self._nan_count <= 3 or self._nan_count % 50 == 0:
-                        self.node.get_logger().warning(
+                        self._safe_log_warn(
                             f"IK returned invalid values (count={self._nan_count}), "
                             f"holding current position"
                         )
-                    self._send_config_to_controllers(current_config, duration_ns=int(1e8))
+                    self._send_config_to_controllers(current_config)
                     self.controller.reset()
                     continue
 
                 self._last_ik_output = new_config.copy()
 
-                # Detect and update speed mode from XR input
-                if state is not None:
-                    new_speed_mode = self._detect_speed_mode_from_state(state)
-                    if new_speed_mode != self._is_full_speed:
-                        self.set_speed_mode(new_speed_mode)
+                # ---- Control is now self-contained in IKController.step() ----
+                #    step() already applies: velocity clamp + damping control.
+                #    No external limiters applied here to avoid control stacking.
+                target = new_config
 
-                # Apply smooth joint step limiting
-                if self._use_smooth_limiter:
-                    target = self._joint_limiter.limit(current_config, new_config)
-                else:
-                    # Legacy hard clamping
-                    delta = new_config - current_config
-                    max_abs_delta = float(np.max(np.abs(delta)))
-                    clamped = max_abs_delta > self._max_joint_delta
-                    if clamped:
-                        scale = self._max_joint_delta / max_abs_delta
-                        target = current_config + delta * scale
-                    else:
-                        target = current_config + delta
-
-                # Apply drift limiting to prevent accumulated error
+                # Apply drift limiting (safety net only, very permissive)
                 with self.q_lock:
                     hw_q = self.state_container.get("hw_q")
                 if hw_q is not None:
                     drift = target - hw_q
                     drift_mag = float(np.max(np.abs(drift)))
+                    # Keep drift gate wide (protection only, not active control)
                     if drift_mag > self._max_drift:
                         target = hw_q + drift * (self._max_drift / drift_mag)
 
@@ -928,30 +986,45 @@ class IKWorker(threading.Thread):
 
                 config_changed = max_abs_delta > self._min_joint_delta
                 if config_changed:
+                    # Rate limit: 30Hz servo
+                    now_t = time.perf_counter()
+                    if now_t - self._last_publish_time < self._min_publish_interval:
+                        self._skipped_frames += 1
+                        continue
+                    self._last_publish_time = now_t
+
+                    # Detect loop overrun (solve+publish took longer than interval)
+                    if self._traj_pub_count > 0 and (now_t - t0_start) > self._min_publish_interval:
+                        self._loop_overruns += 1
+
                     self._commanded_q = target.copy()
                     with self.q_lock:
                         self.state_container["q"] = target
 
                     self._send_config_to_controllers(
                         target,
-                        duration_ns=self._traj_duration_ns,
                     )
 
                     self._traj_pub_count += 1
-                    now_t = time.perf_counter()
                     if now_t - self._last_log_time > 2.0:
+                        # Compute actual publish rate since last log
+                        elapsed = now_t - self._last_log_time
+                        pub_hz = (self._traj_pub_count - self._last_traj_count) / elapsed if elapsed > 0 else 0
+                        self._last_traj_count = self._traj_pub_count
+
                         trk_err = 0.0
                         if hw_q is not None:
                             trk_err = float(np.max(np.abs(target - hw_q)))
-                        ctrl = "fwd" if self._use_forward_controller else "traj"
-                        speed_mode = "FAST" if self._is_full_speed else "SLOW"
-                        self.node.get_logger().info(
-                            f"[{ctrl}] pub={self._traj_pub_count}, "
-                            f"delta={max_abs_delta:.4f}, "
-                            f"trk_err={trk_err:.4f}, "
-                            f"drift_lim={self._max_drift:.3f}, "
-                            f"solve={dt * 1000:.1f}ms, "
-                            f"mode={speed_mode}"
+                        self._safe_log_info(
+                            f"[fwd] pub={self._traj_pub_count}, " +
+                            f"pub_hz={pub_hz:.1f}, " +
+                            f"delta={max_abs_delta:.4f}, " +
+                            f"trk_err={trk_err:.4f}, " +
+                            f"solve={dt * 1000:.1f}ms, " +
+                            f"skip={self._skipped_frames}, " +
+                            f"ik_skip={self._ik_skips}, " +
+                            f"overrun={self._loop_overruns}, " +
+                            f"ctl=damping"
                         )
                         self._last_log_time = now_t
                 elif is_active and deadman_active:
@@ -959,7 +1032,8 @@ class IKWorker(threading.Thread):
 
             except Exception as e:
                 import traceback
-                self.node.get_logger().error(f"Error in IK Worker: {e}\n{traceback.format_exc()}")
+                self._safe_log_error(f"Error in IK Worker: {e}\n{traceback.format_exc()}")
+        self._safe_log_info("IK Worker stopped.")
 
 
 def main():
@@ -999,11 +1073,56 @@ def main():
     controller = None
     ik_worker = None
     q_lock = threading.Lock()
+    shutdown_event = threading.Event()  # Global shutdown gate
     state_container: dict[str, Any] = {
         "active": False,
         "solve_time": 0.0,
         "xr_state": None,
+        "shutdown_event": shutdown_event,
     }
+
+    # ---- Safe publish / logger guards ----
+    # All publish/log in this scope must pass through these to
+    # avoid "publisher's context is invalid" after rclpy.shutdown().
+    def _safe_publish(pub, msg):
+        if shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            pub.publish(msg)
+        except Exception:
+            pass
+
+    def _safe_log_info(msg: str):
+        if shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            node.get_logger().info(msg)
+        except Exception:
+            pass
+
+    def _safe_log_warn(msg: str):
+        if shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            node.get_logger().warning(msg)
+        except Exception:
+            pass
+
+    def _safe_log_error(msg: str):
+        if shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
+        try:
+            node.get_logger().error(msg)
+        except Exception:
+            pass
 
     if node.cli.mode == "ik":
         # Import IK modules only when needed
@@ -1108,7 +1227,7 @@ def main():
             config=config,
             q_lock=q_lock,
         )
-        ik_worker.start()
+        # NOTE: ik_worker.start() is called after the server setup, inside the try/finally block.
     else:
         node.get_logger().info("ROS2 Node starting in Teleop mode")
 
@@ -1180,7 +1299,7 @@ def main():
         msg.header.stamp = stamp
         msg.header.frame_id = node.cli.frame_id
         msg.pose = matrix_to_pose_msg(mat)
-        get_publisher(PoseStamped, topic).publish(msg)
+        _safe_publish(get_publisher(PoseStamped, topic), msg)
 
         tf = TransformStamped()
         tf.header.stamp = tf_stamp  # Use PC timestamp for TF
@@ -1199,7 +1318,7 @@ def main():
         msg.header.frame_id = node.cli.frame_id
         msg.buttons = buttons
         msg.axes = axes
-        get_publisher(Joy, topic).publish(msg)
+        _safe_publish(get_publisher(Joy, topic), msg)
 
     def publish_hand(device, stamp):
         handed = device.get("handedness", "none")
@@ -1230,7 +1349,7 @@ def main():
                 tf.transform.rotation = pose_msg.orientation
                 broadcaster.sendTransform(tf)
 
-        get_publisher(PoseArray, f"xr/hand_{handed}/joints").publish(pose_array)
+        _safe_publish(get_publisher(PoseArray, f"xr/hand_{handed}/joints"), pose_array)
 
     event_processor = EventProcessor(EventSettings())
 
@@ -1238,7 +1357,7 @@ def main():
         try:
             msg = String()
             msg.data = json.dumps(asdict(event))
-            get_publisher(String, f"xr/events/{event.type.value}").publish(msg)
+            _safe_publish(get_publisher(String, f"xr/events/{event.type.value}"), msg)
         except Exception as exc:
             node.get_logger().warning(f"publish_button_event error: {exc}")
 
@@ -1248,6 +1367,11 @@ def main():
     event_processor.on_long_press(callback=publish_button_event)
 
     def teleop_xr_state_callback(_pose, xr_state):
+        # ---- GLOBAL SHUTDOWN GATE: must return before any publish ----
+        if shutdown_event.is_set():
+            return
+        if not rclpy.ok():
+            return
         try:
             # Capture the current event loop for ik_worker if not already set
             if ik_worker and ik_worker.teleop_loop is None:
@@ -1282,7 +1406,7 @@ def main():
             if fetch_latency is not None:
                 latency_msg = Float64()
                 latency_msg.data = float(fetch_latency)
-                get_publisher(Float64, "xr/fetch_latency_ms").publish(latency_msg)
+                _safe_publish(get_publisher(Float64, "xr/fetch_latency_ms"), latency_msg)
 
             left_trigger = 0.0
             right_trigger = 0.0
@@ -1335,14 +1459,45 @@ def main():
             if gripper_bridge:
                 gripper_bridge.update(left_trigger, right_trigger)
         except Exception as exc:
-            node.get_logger().warning(f"xr_state callback error: {exc}")
+            _safe_log_warn(f"xr_state callback error: {exc}")
 
     teleop.subscribe(teleop_xr_state_callback)
 
-    # Start ROS spin thread
-    threading.Thread(target=lambda: rclpy.spin(node), daemon=True).start()
+    # Start ROS spin thread (safe: checks shutdown_event + rclpy.ok())
+    def _ros_spin_loop():
+        while rclpy.ok() and not shutdown_event.is_set():
+            rclpy.spin_once(node, timeout_sec=0.1)
+    threading.Thread(target=_ros_spin_loop, daemon=True).start()
 
-    teleop.run()
+    # Run teleop server in a daemon thread; Ctrl+C reaches main thread.
+    teleop_thread = threading.Thread(target=teleop.run, daemon=True)
+    teleop_thread.start()
+
+    try:
+        ik_worker.start()
+        ik_worker.join()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # ---- STRICT SHUTDOWN ORDER (rclpy.shutdown MUST be last) ----
+        # 0. Global shutdown gate: stops ALL callbacks/publishes immediately
+        shutdown_event.set()
+
+        # 1. Stop websocket server (stop accepting new XR data)
+        teleop.stop()
+
+        # 2. Stop IK worker loop (cease all command publishing)
+        ik_worker.running = False
+
+        # 3. Wait for uvicorn server to fully exit (max 2s)
+        teleop_thread.join(timeout=2)
+
+        # 4. Wait for IK worker to drain and exit
+        if ik_worker.is_alive():
+            ik_worker.join(timeout=1)
+
+        # 5. ONLY NOW shutdown ROS — no more callbacks in flight
+        rclpy.shutdown()
 
 
 if __name__ == "__main__":

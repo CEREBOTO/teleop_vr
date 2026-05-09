@@ -1,4 +1,8 @@
 from typing import List, Optional, Union
+import time
+
+import jax.numpy as jnp
+import jaxlie
 import numpy as np
 
 
@@ -55,3 +59,85 @@ class WeightedMovingFilter:
         if self._filtered_data is None:
             raise ValueError("Filtered data is not available yet")
         return self._filtered_data
+
+
+# ==============================================================
+#  One Euro Filter — single scalar channel
+# ==============================================================
+class OneEuroFilter:
+    """One Euro Filter for a single scalar signal.
+
+    Reference: Casiez, Roussel, Vogel (2012)
+    """
+
+    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.015, d_cutoff: float = 1.0):
+        self._min_cutoff = min_cutoff
+        self._beta = beta
+        self._d_cutoff = d_cutoff
+        self._x_prev: float | None = None
+        self._dx_prev: float | None = None
+        self._t_prev: float | None = None
+
+    def reset(self) -> None:
+        self._x_prev = None
+        self._dx_prev = None
+        self._t_prev = None
+
+    def _alpha(self, cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * np.pi * cutoff)
+        return dt / (dt + tau)
+
+    def filter(self, x: float, t: float) -> float:
+        if self._x_prev is None or self._t_prev is None:
+            self._x_prev = x
+            self._dx_prev = 0.0
+            self._t_prev = t
+            return x
+
+        dt = t - self._t_prev
+        self._t_prev = t
+
+        # Derivative smoothing
+        dx = (x - self._x_prev) / dt if dt > 1e-8 else 0.0
+        a_d = self._alpha(self._d_cutoff, dt)
+        dx = a_d * dx + (1.0 - a_d) * self._dx_prev
+        self._dx_prev = dx
+
+        # Adaptive cutoff: increases with signal speed
+        cutoff = self._min_cutoff + self._beta * abs(dx)
+
+        # Low-pass filter
+        a = self._alpha(cutoff, dt)
+        x_filtered = a * x + (1.0 - a) * self._x_prev
+        self._x_prev = x_filtered
+
+        return x_filtered
+
+
+# ==============================================================
+#  OneEuroPoseFilter — per-channel One Euro on SE3 poses
+# ==============================================================
+class OneEuroPoseFilter:
+    """Applies One Euro filtering independently to each scalar
+    component of a jaxlie.SE3 pose: translation (x,y,z) and
+    rotation quaternion (w,x,y,z)."""
+
+    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.015, d_cutoff: float = 1.0):
+        self._filters = [OneEuroFilter(min_cutoff, beta, d_cutoff) for _ in range(7)]
+
+    def reset(self) -> None:
+        for f in self._filters:
+            f.reset()
+
+    def filter(self, pose: jaxlie.SE3, t: float) -> jaxlie.SE3:
+        trans = np.array(pose.translation())
+        quat = np.array(pose.rotation().wxyz)  # (w, x, y, z)
+        components = np.concatenate([trans, quat])  # [tx, ty, tz, qw, qx, qy, qz]
+
+        filtered = np.array([self._filters[i].filter(float(components[i]), t) for i in range(7)])
+
+        # Use jaxlie for correct construction from wxyz
+        rotation_filtered = jaxlie.SO3(wxyz=jnp.array(filtered[3:]))
+        return jaxlie.SE3.from_rotation_and_translation(
+            rotation_filtered, jnp.array(filtered[:3])
+        )

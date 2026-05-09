@@ -1,8 +1,10 @@
+import time
+
 import jax.numpy as jnp
 import jaxlie
 import numpy as np
 from loguru import logger
-from teleop_xr.utils.filter import WeightedMovingFilter
+from teleop_xr.utils.filter import WeightedMovingFilter, OneEuroPoseFilter
 from teleop_xr.messages import XRState, XRDeviceRole, XRHandedness, XRPose
 from teleop_xr.ik.robot import BaseRobot
 from teleop_xr.ik.solver import PyrokiSolver
@@ -61,6 +63,31 @@ class IKController:
                 filter_weights, data_size=len(default_config)
             )
 
+        # ---- Stability control state ----
+        self._last_config: np.ndarray | None = None
+        self._last_config_prev: np.ndarray | None = None
+        self._step_time: float | None = None
+        self._last_target: np.ndarray | None = None
+        self._wrist_indices: list[int] | None = None
+
+        # Adaptive velocity scaling: track hand speed for responsive following
+        self._prev_hand_poses: dict[str, jaxlie.SE3] = {}
+        self._prev_hand_time: float = 0.0
+        self._hand_speed: float = 0.0
+        self._vel_scale_log_time: float = 0.0
+
+        # ---- XR pose One Euro Filters (per-frame, strict side isolation) ----
+        # One filter per supported frame prevents cross-talk between
+        # left/right hands (each hand must only control its own arm).
+        self._pose_filters: dict[str, OneEuroPoseFilter] = {
+            frame: OneEuroPoseFilter(
+                min_cutoff=4.0,
+                beta=0.15,
+                d_cutoff=1.0,
+            )
+            for frame in self.robot.supported_frames
+        }
+
     def get_mode(self) -> ControlMode:
         """Return the active IK control mode."""
 
@@ -77,6 +104,12 @@ class IKController:
         self.active = False
         self.snapshot_xr = {}
         self.snapshot_robot = {}
+        self._last_config = None
+        self._last_config_prev = None
+        self._last_target = None
+        self._step_time = None
+        for f in self._pose_filters.values():
+            f.reset()
         if self.filter is not None:
             self.filter.reset()
 
@@ -337,20 +370,31 @@ class IKController:
         self.active = False
         self.snapshot_xr = {}
         self.snapshot_robot = {}
-        if self.filter is not None:
-            self.filter.reset()
+        # Reset stability state
+        self._last_config = None
+        self._last_config_prev = None
+        self._last_target = None
+        self._step_time = None
+        for f in self._pose_filters.values():
+            f.reset()
         logger.info("[IKController] Reset triggered")
 
     def step(self, state: XRState, q_current: np.ndarray) -> np.ndarray:
         """
         Execute one control step: update targets and solve for new joint configuration.
 
+        Stability-first pipeline (for ~80ms IK latency):
+          STEP 1  – Pure IK solve (raw output)
+          STEP 2  – Velocity clamp by real dt
+          STEP 3  – Damping control (toward critical damping)
+          STEP 4  – (Optional) weak delay compensation
+
         Args:
             state: The current XR state from the headset.
             q_current: The current joint configuration of the robot.
 
         Returns:
-            np.ndarray: The new (possibly filtered) joint configuration.
+            np.ndarray: The new (stability-filtered) joint configuration.
         """
         if self._mode != ControlMode.TELEOP:
             return q_current
@@ -358,28 +402,41 @@ class IKController:
         is_deadman_active = self._check_deadman(state)
         curr_xr_poses = self._get_device_poses(state)
 
-        # Check if we have all necessary poses
+        # ---- One Euro Filter on XR poses (per-frame, no cross-talk) ----
+        now = time.perf_counter()
+        for k in list(curr_xr_poses.keys()):
+            if k in self._pose_filters:
+                curr_xr_poses[k] = self._pose_filters[k].filter(curr_xr_poses[k], now)
+
         required_keys = self.robot.supported_frames
         has_all_poses = all(k in curr_xr_poses for k in required_keys)
 
         if is_deadman_active and has_all_poses:
             if not self.active:
-                # Engagement transition: take snapshots
+                # ── Engagement transition ──
                 self.active = True
                 self.snapshot_xr = curr_xr_poses
 
-                # Get initial robot FK poses
-                # Cast q_current to jnp.ndarray for JAX-based robot models
                 fk_poses = self.robot.forward_kinematics(jnp.asarray(q_current))
                 self.snapshot_robot = {k: fk_poses[k] for k in required_keys}
 
-                if self.filter is not None:
-                    self.filter.warm_reset(q_current)
+                # Init stability state
+                self._last_config = q_current.copy()
+                self._last_config_prev = q_current.copy()
+                self._last_target = q_current.copy()
+                self._step_time = time.perf_counter()
 
-                logger.info(f"[IKController] Initial Robot FK: {self.snapshot_robot}")
+                # Detect wrist joint indices from actuated joint names
+                if self._wrist_indices is None:
+                    self._wrist_indices = [
+                        i for i, name in enumerate(self.robot.actuated_joint_names)
+                        if "joint6" in name or "joint7" in name
+                    ]
+
+                logger.info(f"[IKController] Engaged.")
                 return q_current
 
-            # Active control
+            # ── Active control ──
             target_L: jaxlie.SE3 | None = None
             target_R: jaxlie.SE3 | None = None
             target_Head: jaxlie.SE3 | None = None
@@ -403,25 +460,156 @@ class IKController:
                     self.snapshot_robot["head"],
                 )
 
+            # ---- Adaptive velocity scaling ----
+            # Compute per-hand speed from One-Euro-filtered poses.
+            # Faster hand motion → higher velocity limit → better following.
+            speeds = []
+            now_av = time.perf_counter()
+            for side in ("left", "right"):
+                if side in curr_xr_poses and side in self._prev_hand_poses:
+                    dt_hand = now_av - self._prev_hand_time
+                    if dt_hand > 0.001:
+                        dpos = float(
+                            np.linalg.norm(
+                                np.array(curr_xr_poses[side].translation())
+                                - np.array(self._prev_hand_poses[side].translation())
+                            )
+                        )
+                        speeds.append(dpos / dt_hand)
+                self._prev_hand_poses[side] = curr_xr_poses[side]
+            self._prev_hand_time = now_av
+
+            if speeds:
+                # Use the faster hand as the primary driver
+                self._hand_speed = max(speeds)
+            else:
+                self._hand_speed = 0.0
+
             if self.solver is not None:
+                # =======================================================
+                #  STEP 1: Pure IK solve
+                # =======================================================
                 q_jax = jnp.asarray(q_current)
-                new_config_jax = self.solver.solve(
+                raw_config_jax = self.solver.solve(
                     target_L, target_R, target_Head, q_jax,
                 )
-                new_config = np.array(new_config_jax)
+                raw_config = np.array(raw_config_jax)
+                self._last_target = raw_config.copy()
 
-                if self.filter is not None:
-                    self.filter.add_data(new_config)
-                    if self.filter.data_ready():
-                        return self.filter.filtered_data
+                # =======================================================
+                #  STEP 1.5: IK jump clamp
+                #     Prevent single-frame IK output discontinuities
+                #     that can cause transient spikes before the
+                #     velocity clamp engages.
+                # =======================================================
+                max_jump = 0.15  # rad
+
+                delta_ik = raw_config - self._last_config
+                delta_ik = np.clip(delta_ik, -max_jump, max_jump)
+                raw_config = self._last_config + delta_ik
+
+                # =======================================================
+                #  STEP 2: Velocity clamp (rate-limiter on joints)
+                # =======================================================
+                now = time.perf_counter()
+                dt = now - self._step_time
+                self._step_time = now
+                dt = float(np.clip(dt, 0.001, 0.2))
+
+                # Adaptive velocity scaling: faster hand → faster arm.
+                # hand_speed is m/s (computed from filtered XR poses above).
+                # gain ≈ 2.0: 0.5 m/s hand → 1.6x vel (3.2 rad/s cap).
+                gain = 1.8
+                vel_scale_raw = 0.6 + self._hand_speed * gain
+                vel_scale = float(np.clip(vel_scale_raw, 0.6, 2.5))
+                base_max_joint_vel = 2.0  # rad/s
+                max_joint_vel = base_max_joint_vel * vel_scale
+
+                max_step = max_joint_vel * dt
+
+                # Debug log every 2 s
+                if now - self._vel_scale_log_time > 2.0:
+                    logger.debug(
+                        f"[vel_scale] hand_speed={self._hand_speed:.3f} m/s  "
+                        f"vel_scale={vel_scale:.2f}x  "
+                        f"max_joint_vel={max_joint_vel:.2f} rad/s"
+                    )
+                    self._vel_scale_log_time = now
+
+                # Per-joint max_step: wrist joints (joint6/joint7)
+                # get a wider velocity window to prevent wrist droop.
+                max_step_array = np.full_like(raw_config, max_step)
+                wrist_scale = 1.8
+                if self._wrist_indices:
+                    max_step_array[self._wrist_indices] *= wrist_scale
+
+                delta_raw = raw_config - self._last_config
+                delta_clipped = np.clip(delta_raw, -max_step_array, max_step_array)
+                new_config = self._last_config + delta_clipped
+
+                # =======================================================
+                #  STEP 3: Damping control
+                #     Pull toward target (alpha) while opposing
+                #     the previous velocity (damping).  Tuned for
+                #     ~critical damping under ~80 ms IK latency.
+                #     Adaptive damping: light for near-static,
+                #     medium for slow motion, heavy for fast motion.
+                # =======================================================
+                alpha = 0.5  # tracking gain
+
+                dq = self._last_config - self._last_config_prev
+                vel = float(np.max(np.abs(dq)))
+
+                if vel < 0.03:
+                    damping = 0.22
+                elif vel < 0.10:
+                    damping = 0.35
+                else:
+                    damping = 0.50
+
+                new_config = (
+                    self._last_config
+                    + alpha * (new_config - self._last_config)
+                    - damping * dq
+                )
+
+                # Update state
+                self._last_config_prev = self._last_config.copy()
+                self._last_config = new_config.copy()
+
+                # =======================================================
+                #  STEP 4 (OPTIONAL): Weak delay compensation
+                #     Uncomment only after STEP 1-3 proven stable.
+                # =======================================================
+                # v = (new_config - self._last_target) / dt
+                # new_config = new_config + v * 0.05
 
                 return new_config
 
             return q_current
         else:
             if self.active:
-                # Disengagement transition
+                # ── Disengagement freeze ──
                 self.active = False
-                if self.filter is not None:
-                    self.filter.reset()
+
+                # Hold current output pose to prevent jumps
+                hold_q = (
+                    self._last_config.copy()
+                    if self._last_config is not None
+                    else q_current
+                )
+
+                # Clear all control history
+                self._last_config = None
+                self._last_config_prev = None
+                self._last_target = None
+                self._step_time = None
+
+                # FREEZE filter state — DON'T reset.
+                # Resetting causes a pose jump on re-engage because the
+                # filter loses its history and restarts at the raw input.
+                # Only hard reset() or set_mode() should clear filter state.
+
+                logger.info(f"[IKController] Disengaged (freeze filter).")
+                return hold_q
             return q_current

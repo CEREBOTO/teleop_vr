@@ -815,18 +815,21 @@ class Teleop:
         ssl_keyfile = os.path.join(THIS_DIR, "key.pem")
         ssl_certfile = os.path.join(THIS_DIR, "cert.pem")
 
-        uvicorn.run(
+        config = uvicorn.Config(
             self.__app,
             host=self.__settings.host,
             port=self.__settings.port,
             ssl_keyfile=ssl_keyfile,
             ssl_certfile=ssl_certfile,
             log_level="info",
+            timeout_graceful_shutdown=1,
         )
+        self._server = uvicorn.Server(config)
+        self._server.run()
 
     def stop(self) -> None:
         """
-        Stops the teleop server.
+        Stops the teleop server immediately.
         """
-        # FastAPI/uvicorn handles shutdown automatically
-        pass
+        if hasattr(self, "_server") and self._server is not None:
+            self._server.should_exit = True

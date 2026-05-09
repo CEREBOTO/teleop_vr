@@ -9,7 +9,7 @@ from teleop_xr.ik.robot import BaseRobot
 
 
 # Default IK solver parameters (can be overridden via environment variables)
-DEFAULT_MAX_ITERATIONS = int(os.environ.get("TELEOP_IK_MAX_ITERATIONS", "10"))
+DEFAULT_MAX_ITERATIONS = int(os.environ.get("TELEOP_IK_MAX_ITERATIONS", "6"))
 DEFAULT_GTOL = float(os.environ.get("TELEOP_IK_GTOL", "1e-4"))
 DEFAULT_FTOL = float(os.environ.get("TELEOP_IK_FTOL", "1e-6"))
 

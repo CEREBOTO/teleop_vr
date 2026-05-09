@@ -57,10 +57,24 @@ run_teleop_real() {
     local LEFT_CAN="${2:-can1}"
 
     source /opt/ros/humble/setup.bash
-    source ~/ros2_ws/install/setup.bash
+    # TODO: Create ~/ros2_ws with openarm_bringup if missing (see setup below)
+    source ~/ros2_ws/install/setup.bash 2>/dev/null || echo "WARNING: ~/ros2_ws not found. Run setup first."
+
     export PATH="$HOME/.local/bin:$PATH"
+
+    # Set PYTHONPATH for local teleop_xr package and pyroki_clone (no pip install needed)
+    TELEOP_XR_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     PYROKI_SRC="$(cd "$SCRIPT_DIR/../.." && pwd)/pyroki_clone/src"
-    export PYTHONPATH="${PYROKI_SRC}:${PYTHONPATH:-}"
+    export PYTHONPATH="${TELEOP_XR_ROOT}:${PYROKI_SRC}:${PYTHONPATH:-}"
+
+    # Conservative parameters for FIRST real hardware test (safety first!)
+    # See docs/REAL_HARDWARE_TESTING.md for tuning
+    export TELEOP_IK_MAX_ITERATIONS="${TELEOP_IK_MAX_ITERATIONS:-10}"
+    export TELEOP_SLOW_MAX_STEP_DEG="${TELEOP_SLOW_MAX_STEP_DEG:-0.5}"
+    export TELEOP_FAST_MAX_STEP_DEG="${TELEOP_FAST_MAX_STEP_DEG:-4.0}"
+    export TELEOP_LIMITER_SOFTNESS="${TELEOP_LIMITER_SOFTNESS:-0.9}"
+    export TELEOP_MAX_DRIFT="${TELEOP_MAX_DRIFT:-0.12}"
+    export TELEOP_USE_SMOOTH_LIMITER="${TELEOP_USE_SMOOTH_LIMITER:-1}"
     export TELEOP_TRAJ_DURATION_MS="${TELEOP_TRAJ_DURATION_MS:-50}"
 
     setup_display
@@ -94,20 +108,21 @@ run_teleop_real() {
     ip -details link show "$RIGHT_CAN" 2>/dev/null | head -3 || true
     ip -details link show "$LEFT_CAN" 2>/dev/null | head -3 || true
 
-    echo "[2/4] Launching OpenArm bimanual with real hardware..."
+    echo "[2/4] Launching OpenArm bimanual with real hardware (forward controller)..."
     ros2 launch openarm_bringup openarm.bimanual.launch.py \
       right_can_interface:="$RIGHT_CAN" \
-      left_can_interface:="$LEFT_CAN" 2>&1 &
+      left_can_interface:="$LEFT_CAN" \
+      robot_controller:=forward_position_controller 2>&1 &
     LAUNCH_PID=$!
     sleep 8
 
-    echo "[3/3] Launching teleop_xr with IK mode..."
+    echo "[3/3] Launching teleop_xr with IK mode (forward position servo)..."
     python3 -m teleop_xr.ros2 \
       --mode ik \
       --robot-class openarm \
       --urdf-topic /robot_description \
-      --left-output-topic /left_joint_trajectory_controller/joint_trajectory \
-      --right-output-topic /right_joint_trajectory_controller/joint_trajectory \
+      --left-output-topic /left_forward_position_controller/commands \
+      --right-output-topic /right_forward_position_controller/commands \
       --left-gripper-topic /left_gripper_controller/gripper_cmd \
       --right-gripper-topic /right_gripper_controller/gripper_cmd 2>&1 &
     TELEOP_PID=$!
@@ -128,17 +143,49 @@ run_teleop_real() {
     echo "============================================="
 
     cleanup() {
+        # Guard: prevent double execution on repeated SIGINT
+        if [ -n "${_CLEANUP_RUN}" ]; then
+            return
+        fi
+        _CLEANUP_RUN=1
         echo ""
         echo "Shutting down REAL HARDWARE..."
-        kill $TELEOP_PID 2>/dev/null
-        kill $LAUNCH_PID 2>/dev/null
-        wait $TELEOP_PID 2>/dev/null
-        wait $LAUNCH_PID 2>/dev/null
-        echo "Done. Motors should hold last position."
+
+        # STEP 1: Kill teleop first (stop sending commands)
+        echo "[cleanup] teleop stopping..."
+        kill $TELEOP_PID 2>/dev/null || true
+        wait $TELEOP_PID 2>/dev/null || true
+
+        # Three-step graceful → forceful fallback
+        pkill -INT -f "teleop_xr.ros2" 2>/dev/null || true
+        sleep 0.5
+        pkill -TERM -f "teleop_xr.ros2" 2>/dev/null || true
+        sleep 0.5
+        pkill -9 -f "teleop_xr.ros2" 2>/dev/null || true
+        echo "[cleanup] teleop stopped"
+
+        # STEP 2: Wait for trajectory topics to drain
+        sleep 1
+
+        # STEP 3: Deactivate controllers gracefully
+        echo "[cleanup] controllers deactivating..."
+        ros2 control switch_controllers --deactivate \
+            left_forward_position_controller \
+            right_forward_position_controller 2>/dev/null || true
+        echo "[cleanup] controllers deactivated"
+
+        # STEP 4: Kill launch process last
+        kill $LAUNCH_PID 2>/dev/null || true
+        wait $LAUNCH_PID 2>/dev/null || true
+        echo "[cleanup] launch stopped"
+
+        # Ensure no background jobs linger (prevents bash wait hang)
+        jobs -p | xargs -r kill -9 2>/dev/null || true
+        wait 2>/dev/null || true
     }
     trap cleanup INT TERM
 
-    wait
+    wait $LAUNCH_PID 2>/dev/null || true
 }
 
 FG_MODE=false

@@ -29,6 +29,20 @@ class OpenArmRobot(BaseRobot):
         super().__init__()
         urdf = self._load_urdf(urdf_string)
 
+        # Lock finger joints as fixed so they are excluded from the IK
+        # optimization variable, reducing the DoF from 18 (14 arm + 4 finger)
+        # to 14 (arm only).  Same pattern as FrankaRobot.
+        for joint_name in (
+            "openarm_left_finger_joint1",
+            "openarm_left_finger_joint2",
+            "openarm_right_finger_joint1",
+            "openarm_right_finger_joint2",
+        ):
+            if joint_name in urdf.joint_map:
+                urdf.joint_map[joint_name].type = "fixed"
+                urdf.joint_map[joint_name].mimic = None
+        urdf._update_actuated_joints()
+
         self.robot: pk.Robot = pk.Robot.from_urdf(urdf)
         self.robot_coll = pk.collision.RobotCollision.from_urdf(urdf)
 
@@ -179,7 +193,7 @@ class OpenArmRobot(BaseRobot):
                     target_L,
                     jnp.array(self.L_ee_link_idx, dtype=jnp.int32),
                     pos_weight=50.0,
-                    ori_weight=10.0,
+                    ori_weight=4.0,  # reduced from 10.0 — VR teleop prioritises position latency
                 )
             )
 
@@ -191,7 +205,7 @@ class OpenArmRobot(BaseRobot):
                     target_R,
                     jnp.array(self.R_ee_link_idx, dtype=jnp.int32),
                     pos_weight=50.0,
-                    ori_weight=10.0,
+                    ori_weight=4.0,
                 )
             )
 
@@ -203,8 +217,18 @@ class OpenArmRobot(BaseRobot):
                 self.robot_coll,
                 JointVar(0),
                 margin=0.05,
-                weight=10.0,
+                weight=3.0,  # softened from 10.0 — VR teleop does not need strict geometry
             )
         )
+
+        # One-shot telemetry: log cost parameters once for verification
+        if not hasattr(self, "_costs_logged"):
+            self._costs_logged = True
+            import logging
+            logging.getLogger("teleop_xr.ik").info(
+                f"[ik_costs] pos_weight=50.0  ori_weight=4.0  "
+                f"self_collision(weight=3.0, margin=0.05)  "
+                f"limit_weight=100.0  manipulability_weight=0.01  rest_weight=5.0"
+            )
 
         return costs

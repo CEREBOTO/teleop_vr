@@ -15,7 +15,7 @@ class IKConfig:
     """IK solver configuration parameters."""
     
     # IK solver parameters
-    ik_max_iterations: int = 10
+    ik_max_iterations: int = 6
     ik_gtol: float = 1e-4
     ik_ftol: float = 1e-6
     
@@ -32,7 +32,7 @@ class IKConfig:
     # Legacy parameters
     max_joint_delta: float = 0.03
     min_joint_delta: float = 0.002
-    max_drift: float = 0.06
+    max_drift: float = 0.12
     traj_duration_ms: float = 20.0
     
     def __post_init__(self):
@@ -92,7 +92,7 @@ class IKConfig:
         """Create configuration from environment variables."""
         return cls(
             # IK solver
-            ik_max_iterations=int(os.environ.get("TELEOP_IK_MAX_ITERATIONS", "10")),
+            ik_max_iterations=int(os.environ.get("TELEOP_IK_MAX_ITERATIONS", "6")),
             ik_gtol=float(os.environ.get("TELEOP_IK_GTOL", "1e-4")),
             ik_ftol=float(os.environ.get("TELEOP_IK_FTOL", "1e-6")),
             
@@ -113,7 +113,7 @@ class IKConfig:
             # Legacy
             max_joint_delta=float(os.environ.get("TELEOP_MAX_JOINT_DELTA", "0.03")),
             min_joint_delta=float(os.environ.get("TELEOP_MIN_JOINT_DELTA", "0.002")),
-            max_drift=float(os.environ.get("TELEOP_MAX_DRIFT", "0.06")),
+            max_drift=float(os.environ.get("TELEOP_MAX_DRIFT", "0.12")),
             traj_duration_ms=float(os.environ.get("TELEOP_TRAJ_DURATION_MS", "20")),
         )
 
